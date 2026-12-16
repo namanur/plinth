@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Plinth — WebGL2 MRT Freestyle &amp; Spider-Verse NPR Viewer</title>
+<style>
+  :root {
+    --paper: #F5F0E6;
+    --ink: #121212;
+    --red: #D9381E;
+    --teal: #145A5A;
+    --mustard: #E8A825;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: 'Space Grotesk', system-ui, -apple-system, sans-serif;
+    overflow: hidden;
+    height: 100vh;
+    width: 100vw;
+  }
+  #canvas-wrap { position: fixed; inset: 0; }
+  .hud {
+    position: fixed; top: 16px; left: 16px; z-index: 10;
+    background: var(--paper);
+    border: 3px solid var(--ink);
+    box-shadow: 5px 5px 0 var(--ink);
+    padding: 12px 14px;
+    max-width: 340px;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 10px;
+    margin-bottom: 10px;
+    border-bottom: 2px solid var(--ink);
+    padding-bottom: 8px;
+  }
+  .brand-badge {
+    width: 28px; height: 28px; background: var(--red);
+    border: 2px solid var(--ink); display: grid; place-items: center;
+    color: var(--paper); font-weight: 900; font-size: 14px;
+  }
+  .brand h1 { font-size: 16px; font-weight: 900; letter-spacing: 0.04em; text-transform: uppercase; }
+  .brand span { font-size: 11px; color: var(--teal); font-weight: 700; display: block; }
+  .modes { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 10px; }
+  button {
+    font-family: inherit; font-size: 12px; font-weight: 800;
+    padding: 7px 8px; cursor: pointer;
+    background: var(--paper); color: var(--ink);
+    border: 2px solid var(--ink);
+    box-shadow: 2px 2px 0 var(--ink);
+    transition: transform 0.08s ease;
+  }
+  button:hover { transform: translate(-1px, -1px); }
+  button.active { background: var(--ink); color: var(--paper); box-shadow: 0 0 0 var(--ink); }
+  .toggles { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .toggles button.on { background: var(--teal); color: var(--paper); }
+  .meta {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; line-height: 1.45;
+    background: #EAE2D3; border: 2px solid var(--ink);
+    padding: 6px 8px;
+  }
+  .drop-hint {
+    position: fixed; bottom: 14px; right: 16px; z-index: 10;
+    background: var(--mustard); color: var(--ink);
+    border: 2px solid var(--ink); box-shadow: 3px 3px 0 var(--ink);
+    padding: 6px 10px; font-size: 11px; font-weight: 800;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="canvas-wrap"></div>
+<div class="hud">
+  <div class="brand">
+    <div class="brand-badge">P</div>
+    <div>
+      <h1>Plinth NPR</h1>
+      <span>WebGL2 MRT · Chained Brush Quads</span>
+    </div>
+  </div>
+  <div class="modes">
+    <button data-mode="0" class="active">1 · PBR Studio</button>
+    <button data-mode="1">2 · CAD Wireframe</button>
+    <button data-mode="2">3 · Freestyle Ink</button>
+    <button data-mode="3">4 · Spider-Verse</button>
+  </div>
+  <div class="toggles">
+    <button id="btn-roof">Hide Roof</button>
+    <button id="btn-strokes" class="on">Ink Strokes</button>
+    <button id="btn-wobble" class="on">Ink Wobble</button>
+  </div>
+  <div class="meta" id="stats">Loading demo_room.glb + demo_strokes.json…</div>
+</div>
+<div class="drop-hint">Drag &amp; drop any .glb + strokes.json</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+const wrap = document.getElementById('canvas-wrap');
+const statsEl = document.getElementById('stats');
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+wrap.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xF5F0E6);
+
+const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.05, 100);
+camera.position.set(4.6, 3.6, 5.2);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.target.set(0, 0.9, 0);
+
+// Sunlit architectural lighting (1 shadow-casting directional light for 8 GB RAM efficiency)
+const hemi = new THREE.HemisphereLight(0xFFFDF8, 0xC8B8A2, 0.85);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xFFF3DE, 2.2);
+sun.position.set(5.0, 8.0, 4.5);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+sun.shadow.bias = -0.0005;
+scene.add(sun);
+
+const rim = new THREE.DirectionalLight(0xA6D8D4, 0.55);
+rim.position.set(-4.0, 3.0, -5.0);
+scene.add(rim);
+
+const gridHelper = new THREE.GridHelper(10, 20, 0x145A5A, 0xCFC5B4);
+gridHelper.visible = false;
+scene.add(gridHelper);
+
+// Post-processing render target (color + depth for Roberts Cross outlines & Ben-Day halftone)
+const rt = new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight, {
+  minFilter: THREE.LinearFilter,
+  magFilter: THREE.LinearFilter,
+  format: THREE.RGBAFormat,
+  depthBuffer: true,
+  depthTexture: new THREE.DepthTexture(window.innerWidth, window.innerHeight, THREE.UnsignedIntType),
+});
+
+const postScene = new THREE.Scene();
+const postCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+const postMat = new THREE.ShaderMaterial({
+  uniforms: {
+    tColor: { value: rt.texture },
+    tDepth: { value: rt.depthTexture },
+    uResolution: { value: new THREE.Vector2(window.innerWidth, window.innerHeight) },
+    uMode: { value: 0 },
+    uWobble: { value: 1.0 },
+    uNear: { value: camera.near },
+    uFar: { value: camera.far },
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = vec4(position.xy, 0.0, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D tColor;
+    uniform sampler2D tDepth;
+    uniform vec2 uResolution;
+    uniform int uMode;
+    uniform float uWobble;
+    uniform float uNear;
+    uniform float uFar;
+    varying vec2 vUv;
+
+    float linDepth(vec2 uv) {
+      float z = texture2D(tDepth, uv).x * 2.0 - 1.0;
+      return (2.0 * uNear * uFar) / (uFar + uNear - z * (uFar - uNear));
+    }
+
+    float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+    vec2 wobbleUv(vec2 uv) {
+      if (uWobble < 0.5) return uv;
+      float wx = sin(uv.y * 140.0) * 0.7 + cos(uv.x * 95.0) * 0.5;
+      float wy = cos(uv.x * 130.0) * 0.7 + sin(uv.y * 85.0) * 0.5;
+      return uv + vec2(wx, wy) / uResolution;
+    }
+
+    void main() {
+      vec2 px = 1.0 / uResolution;
+      vec2 uv = (uMode >= 2) ? wobbleUv(vUv) : vUv;
+      vec4 base = texture2D(tColor, vUv);
+
+      if (uMode == 0 || uMode == 1) {
+        gl_FragColor = base;
+        return;
+      }
+
+      // Roberts Cross on linearized depth + luminance for crisp silhouette & crease edges
+      float d0 = linDepth(uv + vec2(-px.x, -px.y));
+      float d1 = linDepth(uv + vec2( px.x,  px.y));
+      float d2 = linDepth(uv + vec2( px.x, -px.y));
+      float d3 = linDepth(uv + vec2(-px.x,  px.y));
+      float dEdge = length(vec2(d0 - d1, d2 - d3)) / max(0.25, linDepth(uv));
+
+      float c0 = luma(texture2D(tColor, uv + vec2(-px.x, -px.y)).rgb);
+      float c1 = luma(texture2D(tColor, uv + vec2( px.x,  px.y)).rgb);
+      float c2 = luma(texture2D(tColor, uv + vec2( px.x, -px.y)).rgb);
+      float c3 = luma(texture2D(tColor, uv + vec2(-px.x,  px.y)).rgb);
+      float cEdge = length(vec2(c0 - c1, c2 - c3));
+
+      float outline = smoothstep(0.035, 0.09, dEdge) + smoothstep(0.18, 0.34, cEdge);
+      outline = clamp(outline, 0.0, 1.0);
+      vec3 ink = vec3(0.07, 0.07, 0.07);
+
+      if (uMode == 2) {
+        // Freestyle Ink: warm paper wash + crisp ink contours
+        vec3 paper = mix(vec3(0.96, 0.94, 0.90), base.rgb, 0.65);
+        gl_FragColor = vec4(mix(paper, ink, outline), 1.0);
+        return;
+      }
+
+      // Mode 3: Spider-Verse Ben-Day Halftone + Analytic Zero-VRAM Cross-Hatching
+      float L = luma(base.rgb);
+      vec3 poster = floor(base.rgb * 4.0 + 0.35) / 4.0;
+      vec2 sc = gl_FragCoord.xy;
+      float angle = 0.610865; // 35 deg
+      mat2 rot = mat2(cos(angle), -sin(angle), sin(angle), cos(angle));
+      vec2 rp = (rot * sc) / 6.5;
+      float dist = length(fract(rp) - 0.5);
+      float dotR = sqrt(max(0.0, 0.68 - L)) * 0.52;
+      float fw = fwidth(dist);
+      float halftone = (L < 0.65) ? (1.0 - smoothstep(dotR - fw, dotR + fw, dist)) : 0.0;
+
+      // Analytic 2-layer cross-hatching in deep shadows (L < 0.38)
+      float h1 = 1.0 - smoothstep(0.0, 0.18, abs(sin((sc.x + sc.y) * 0.45)));
+      float h2 = (L < 0.26) ? (1.0 - smoothstep(0.0, 0.16, abs(sin((sc.x - sc.y) * 0.45)))) : 0.0;
+      float hatch = (L < 0.38) ? max(h1, h2) * 0.55 : 0.0;
+
+      vec3 col = mix(poster, ink, clamp(halftone * 0.55 + hatch + outline, 0.0, 1.0));
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+});
+postScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), postMat));
+
+let modelRoot = null;
+let strokeGroup = new THREE.Group();
+scene.add(strokeGroup);
+
+let currentMode = 0;
+let hideRoof = false;
+let showStrokes = true;
+
+// Build camera-facing screen-space variable-width tapered brush quads from chained polylines
+function buildBrushQuads(strokeData) {
+  strokeGroup.clear();
+  if (!strokeData || !strokeData.polylines) return 0;
+
+  const positions = [];
+  const nexts = [];
+  const sides = [];
+  const arcTs = [];
+  const indices = [];
+  let vBase = 0;
+
+  for (const pl of strokeData.polylines) {
+    const pts = pl.points;
+    const ts = pl.t || pts.map((_, i) => i / Math.max(1, pts.length - 1));
+    if (!pts || pts.length < 2) continue;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i], b = pts[i + 1];
+      const ta = ts[i] ?? 0, tb = ts[i + 1] ?? 1;
+      positions.push(a[0], a[1], a[2], a[0], a[1], a[2], b[0], b[1], b[2], b[0], b[1], b[2]);
+      nexts.push(b[0], b[1], b[2], b[0], b[1], b[2], a[0], a[1], a[2], a[0], a[1], a[2]);
+      sides.push(-1, 1, 1, -1);
+      arcTs.push(ta, ta, tb, tb);
+      indices.push(vBase, vBase + 1, vBase + 2, vBase, vBase + 2, vBase + 3);
+      vBase += 4;
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('aOther', new THREE.Float32BufferAttribute(nexts, 3));
+  geo.setAttribute('aSide', new THREE.Float32BufferAttribute(sides, 1));
+  geo.setAttribute('aArcT', new THREE.Float32BufferAttribute(arcTs, 1));
+  geo.setIndex(indices);
+
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uResolution: { value: new THREE.Vector2(window.innerWidth, window.innerHeight) },
+      uBaseWidth: { value: 2.6 },
+      uColor: { value: new THREE.Color(0x121212) },
+    },
+    vertexShader: `
+      attribute vec3 aOther;
+      attribute float aSide;
+      attribute float aArcT;
+      uniform vec2 uResolution;
+      uniform float uBaseWidth;
+      varying float vArcT;
+      void main() {
+        vArcT = aArcT;
+        vec4 p0 = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        vec4 p1 = projectionMatrix * modelViewMatrix * vec4(aOther, 1.0);
+        vec2 s0 = (p0.xy / p0.w) * uResolution * 0.5;
+        vec2 s1 = (p1.xy / p1.w) * uResolution * 0.5;
+        vec2 dir = normalize(s1 - s0 + vec2(1e-5, 0.0));
+        vec2 perp = vec2(-dir.y, dir.x);
+        // Taper brush ends smoothly using chained arc-length t
+        float taper = smoothstep(0.0, 0.14, aArcT) * smoothstep(1.0, 0.86, aArcT);
+        float w = uBaseWidth * (0.45 + 0.75 * taper);
+        vec2 offset = perp * aSide * w / uResolution * p0.w;
+        gl_Position = p0 + vec4(offset, -0.0004 * p0.w, 0.0);
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uColor;
+      varying float vArcT;
+      void main() {
+        gl_FragColor = vec4(uColor, 1.0);
+      }
+    `,
+    side: THREE.DoubleSide,
+  });
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  strokeGroup.add(mesh);
+  return strokeData.polylines.length;
+}
+
+function applyMode() {
+  postMat.uniforms.uMode.value = currentMode;
+  gridHelper.visible = (currentMode === 1);
+  strokeGroup.visible = showStrokes && (currentMode >= 1);
+  if (modelRoot) {
+    modelRoot.traverse((obj) => {
+      if (obj.isMesh && obj.material) {
+        obj.material.wireframe = (currentMode === 1);
+      }
+      if (obj.userData && (obj.userData.role === 'Roof' || /roof|ceiling/i.test(obj.name))) {
+        obj.visible = !hideRoof;
+      }
+    });
+  }
+}
+
+document.querySelectorAll('.modes button').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.modes button').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    currentMode = parseInt(btn.dataset.mode, 10);
+    applyMode();
+  });
+});
+
+document.getElementById('btn-roof').addEventListener('click', (e) => {
+  hideRoof = !hideRoof;
+  e.target.classList.toggle('on', hideRoof);
+  applyMode();
+});
+document.getElementById('btn-strokes').addEventListener('click', (e) => {
+  showStrokes = !showStrokes;
+  e.target.classList.toggle('on', showStrokes);
+  applyMode();
+});
+document.getElementById('btn-wobble').addEventListener('click', (e) => {
+  const on = postMat.uniforms.uWobble.value > 0.5 ? 0.0 : 1.0;
+  postMat.uniforms.uWobble.value = on;
+  e.target.classList.toggle('on', on > 0.5);
+});
+
+const loader = new GLTFLoader();
+let loadedParts = 0, loadedPolylines = 0;
+
+function updateStats() {
+  statsEl.textContent = `Parts: ${loadedParts} | Chained Strokes: ${loadedPolylines} | Mode: ${['PBR','Wire','Ink','Spider-Verse'][currentMode]}`;
+}
+
+async function loadDefaultAssets() {
+  try {
+    const gltf = await loader.loadAsync('./demo_room.glb');
+    if (modelRoot) scene.remove(modelRoot);
+    modelRoot = gltf.scene;
+    loadedParts = 0;
+    modelRoot.traverse((o) => {
+      if (o.isMesh) {
+        o.castShadow = true;
+        o.receiveShadow = true;
+        loadedParts++;
+      }
+    });
+    scene.add(modelRoot);
+  } catch (err) {
+    statsEl.textContent = 'Drop a .glb + strokes.json to inspect (run `plinth demo-room` first).';
+  }
+  try {
+    const res = await fetch('./demo_strokes.json');
+    if (res.ok) {
+      const data = await res.json();
+      loadedPolylines = buildBrushQuads(data);
+    }
+  } catch (_) {}
+  applyMode();
+  updateStats();
+}
+
+// Drag-and-drop support for local .glb and .json
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  for (const file of e.dataTransfer.files) {
+    if (file.name.endsWith('.glb')) {
+      const buf = await file.arrayBuffer();
+      loader.parse(buf, '', (gltf) => {
+        if (modelRoot) scene.remove(modelRoot);
+        modelRoot = gltf.scene;
+        loadedParts = 0;
+        modelRoot.traverse((o) => { if (o.isMesh) loadedParts++; });
+        scene.add(modelRoot);
+        applyMode();
+        updateStats();
+      });
+    } else if (file.name.endsWith('.json')) {
+      const txt = await file.text();
+      loadedPolylines = buildBrushQuads(JSON.parse(txt));
+      applyMode();
+      updateStats();
+    }
+  }
+});
+
+window.addEventListener('resize', () => {
+  const w = window.innerWidth, h = window.innerHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  rt.setSize(w, h);
+  postMat.uniforms.uResolution.value.set(w, h);
+});
+
+loadDefaultAssets();
+
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  if (currentMode >= 2) {
+    renderer.setRenderTarget(rt);
+    renderer.render(scene, camera);
+    renderer.setRenderTarget(null);
+    renderer.render(postScene, postCam);
+  } else {
+    renderer.setRenderTarget(null);
+    renderer.render(scene, camera);
+  }
+}
+animate();
+</script>
+</body>
+</html>

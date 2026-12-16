@@ -1,0 +1,9 @@
+[package]
+name = "plinth-lint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Image-independent structural linter (FLUSH_FACES, floating parts, ground dip), fail-closed receipts, and content-addressed programRef store."
+
+[dependencies]
+plinth-core = { path = "../plinth-core" }

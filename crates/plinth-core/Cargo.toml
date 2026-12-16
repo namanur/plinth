@@ -1,0 +1,8 @@
+[package]
+name = "plinth-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core f64 geometry, OKLab shading, deterministic RNG, primitives, and binary glTF 2.0 exporter for Plinth."
+
+[dependencies]

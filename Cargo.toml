@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/plinth-core",
+    "crates/plinth-botany",
+    "crates/plinth-strokes",
+    "crates/plinth-lint",
+    "crates/plinth-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

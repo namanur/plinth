@@ -1,0 +1,9 @@
+[package]
+name = "plinth-strokes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Freestyle/Line-Art edge extraction, material-ID seams, greedy polyline chaining with arc-length t, and JSON stroke export."
+
+[dependencies]
+plinth-core = { path = "../plinth-core" }

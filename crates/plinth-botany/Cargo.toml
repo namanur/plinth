@@ -1,0 +1,9 @@
+[package]
+name = "plinth-botany"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Procedural botany: Bishop-frame stems, UV-grid Bezier leaves with 2D Monstera fenestration, Space Colonization trees, and rule-based scatter."
+
+[dependencies]
+plinth-core = { path = "../plinth-core" }
