@@ -2,6 +2,8 @@
 //! recessed openings, streets, and semantic affordance anchors.
 //! Pure Rust `std` + `plinth_core`.
 
+pub mod instancing_arena;
+
 use plinth_core::{primitives, Color, Material, Mesh, PartRole, Scene, Vec3};
 use std::fmt::Write as _;
 
