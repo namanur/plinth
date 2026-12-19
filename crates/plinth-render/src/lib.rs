@@ -2,6 +2,7 @@
 //! Outputs RGB24 frames ready to pipe directly to `ffmpeg -f rawvideo -pix_fmt rgb24`.
 
 pub mod revz_ibl;
+pub mod visbuf_avx2;
 
 use plinth_core::{Scene, Vec3};
 
