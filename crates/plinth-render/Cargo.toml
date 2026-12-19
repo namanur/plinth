@@ -1,0 +1,9 @@
+[package]
+name = "plinth-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, Chrome-less pure-Rust CPU 3D PBR rasterizer piping raw RGB24 frames directly to ffmpeg."
+
+[dependencies]
+plinth-core = { path = "../plinth-core" }

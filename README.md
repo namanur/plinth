@@ -5,7 +5,7 @@
 <h1 align="center">PLINTH</h1>
 
 <p align="center">
-  <strong>Lightweight, zero-dependency, pure-Rust 3D geometry, botanical modeling, Freestyle ink strokes, and fail-closed structural QA for LLMs &amp; Three.js.</strong>
+  <strong>Headless, low-RAM, pure-Rust 3D virtual-set engine for LLMs — build cities, rooms, plants, and characters from references, stage cameras, and record shots for Three.js &amp; filmmaking.</strong>
 </p>
 
 <p align="center">
@@ -16,25 +16,34 @@
 
 ## Why Plinth Exists
 
-Blender is incredible, but it is a 300+ MB GUI suite built for human mouse clicks—not for 10–20 LLM agents iterating on rooms, plants, and stylized Three.js scenes on an 8 GB RAM Linux laptop.
+Blender is powerful, but it is a heavy GUI suite built for human mouse clicks—not for LLM agents generating a full city block or interior virtual set from a drawing, placing characters inside it, moving cameras, and recording takes on an 8 GB RAM machine.
 
-**Plinth** distills the highest-leverage ideas from modern headless 3D engines (`vcad`, `KILN`, `instruktlabs/kiln`, `wrong.systems`, and `manifold`) into a clean-room, **MIT-licensed pure-`std` Rust workspace** that compiles in under 2 seconds and outputs native `.glb` + chained ink stroke JSON + fail-closed spatial audit receipts.
+**Plinth** is a clean-room, **MIT-licensed pure-`std` Rust workspace** designed as a lightweight, headless 3D workspace drop-in for LLMs. It compiles to a **401 KB** native binary in ~3 seconds and outputs standard `.glb` scenes, chained Freestyle/blueprint edge strokes, and fail-closed spatial QA receipts so LLMs never ship floating props or z-fighting walls.
 
 ## Workspace Architecture
 
 ```text
 plinth/
-├── assets/plinth-icon.png         # Neo-Brutalist Risograph emblem
+├── assets/plinth-icon.png         # Plinth repository emblem
 ├── docs/ARCHITECTURE.md           # TigerStyle crate contracts & invariants
 ├── crates/
-│   ├── plinth-core/               # f64 Mesh, OKLab color mixing, baked cavity/top/under shade, Bishop-frame sweeps, binary glTF 2.0 (.glb) exporter
-│   ├── plinth-botany/             # Parallel Transport stems, golden-angle phyllotaxis, UV-grid Bezier leaves, 2D Monstera fenestration, Space Colonization + da Vinci pipe model, rule-based scatter
-│   ├── plinth-strokes/            # Dihedral creases, boundaries, material-ID seams, greedy polyline chaining with normalized arc_t in [0,1], JSON export
-│   ├── plinth-lint/               # Structural QA (FLUSH_FACES + nudge vector, FLOATING_PART, GROUND_DIP), Holds/Stale/Violated receipts, content-addressed programRef store
+│   ├── plinth-core/               # f64 Mesh, OKLab shading, Bishop-frame sweeps, binary glTF 2.0 (.glb) exporter
+│   ├── plinth-botany/             # Parallel Transport stems, phyllotaxis, UV-grid Bezier leaves, Space Colonization trees, scatter
+│   ├── plinth-strokes/            # Dihedral creases, boundaries, material-ID seams, greedy polyline chaining, JSON export
+│   ├── plinth-lint/               # Structural QA (FLUSH_FACES + nudge vector, FLOATING_PART, GROUND_DIP), fail-closed receipts, programRef store
 │   └── plinth-cli/                # `plinth` CLI (`plinth demo-room`, `plinth version`)
-├── viewer/index.html              # WebGL2 Three.js NPR Viewer (PBR Studio, CAD Wireframe, Freestyle Ink + Roberts Cross + UV wobble + brush quads, Spider-Verse Ben-Day Halftone)
+├── viewer/index.html              # Three.js Virtual-Set Viewport (Lit PBR, Clay Studio, CAD Wireframe, Freestyle Ink + Roof Cutaway)
 └── scripts/dag_runner.py          # Zero-dependency Kahn-DAG + SHA-256 early-cutoff cache runner composing `plinth` with permissive binaries (hullyeah, bonedry, jolteon, clipen)
 ```
+
+## Roadmap: Headless Virtual Set & Movie Pipeline
+
+- **v0.1 (Shipped):** Pure-Rust geometry kernel, `.glb` exporter, procedural botany, chained Freestyle strokes, fail-closed spatial linter (`FLUSH_FACES` / `FLOATING_PART` / `GROUND_DIP`), Kahn-DAG runner, and Three.js viewport.
+- **v0.2 (Next — Virtual Set & Camera Rig):**
+  - Declarative scene DSL (`plinth-scene`) for city blocks, architecture, interiors, and named anchors.
+  - Camera rail & shot-list engine (keyframed dolly/pan/orbit, focal length, 16:9 / 9:16 framing, deterministic frame capture).
+  - Character rigging & animation handoff (via `bonedry` / glTF skeletal clips) + physics/collision settling (via `hullyeah` / `phyz`).
+  - `plinth-mcp` stdio server for direct LLM virtual-set construction and live shot iteration.
 
 ## Quick Start
 
@@ -42,20 +51,12 @@ plinth/
 # Run all 15 workspace unit tests (zero external crates, compiles in <1s)
 cargo test --workspace
 
-# Generate the demo sunlit studio room (GLB + chained Freestyle strokes + audit receipt)
+# Generate the demo virtual set (GLB + chained strokes + fail-closed audit receipt)
 cargo run --release -p plinth-cli -- demo-room viewer
 
-# Preview in the Three.js WebGL2 NPR viewer
+# Preview in the Three.js virtual-set viewport
 python3 -m http.server 8080 -d viewer
 # Open http://localhost:8080
-```
-
-## Composing External Permissive Engines (DAG Runner)
-
-Instead of turning Plinth into a monolith, `scripts/dag_runner.py` composes `plinth` with permissive MIT/Apache-2.0 binaries (`hullyeah` for UV packing/CoACD hulls/ORM baking, `bonedry` for XPBD cloth & wind sway, `jolteon` for mathematical render oracles, `clipen` for 2D vector→3D extrusions) using topological Kahn waves and SHA-256 early-cutoff caching:
-
-```bash
-python3 scripts/dag_runner.py --self-test
 ```
 
 ## License
