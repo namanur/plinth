@@ -1,0 +1,1342 @@
+//! Spec 07 & Spec 08: R32Uint Visibility Buffer + Single-Pass Deferred Resolve
+//! + AVX2 8x8 Tile-Binned Rasterizer + Intel MSOC Masked Hi-Z.
+//!
+//! Pure Rust (edition 2021), `std` only, zero external crates.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Coarse bin dimension in pixels (64x64).
+pub const COARSE_TILE_SIZE: usize = 64;
+/// L1D-resident micro-tile dimension in pixels (8x8).
+pub const MICRO_TILE_SIZE: usize = 8;
+/// Masked Hi-Z tile width in pixels (32x8).
+pub const HIZ_TILE_W: usize = 32;
+/// Masked Hi-Z tile height in pixels (32x8).
+pub const HIZ_TILE_H: usize = 8;
+/// Subpixel fixed-point precision bits (1/16 px). Keeps 4K coordinates well inside i64.
+const SUBPIXEL_BITS: i32 = 4;
+const SUBPIXEL_SCALE: f32 = (1 << SUBPIXEL_BITS) as f32;
+
+/// Packs a 14-bit `draw_id` and 18-bit `tri_id` into a non-zero `R32Uint` visibility ID.
+/// `0` is reserved for background sky.
+#[inline]
+pub fn pack_vis_id(draw_id: u32, tri_id: u32) -> u32 {
+    debug_assert!(draw_id < (1 << 14), "draw_id exceeds 14 bits");
+    debug_assert!(tri_id < (1 << 18), "tri_id exceeds 18 bits");
+    let packed = ((draw_id & 0x3FFF) << 18) | (tri_id & 0x3FFFF);
+    packed.wrapping_add(1)
+}
+
+/// Unpacks an `R32Uint` visibility ID into `Some((draw_id, tri_id))`, or `None` for sky (`0`).
+#[inline]
+pub fn unpack_vis_id(vis: u32) -> Option<(u32, u32)> {
+    if vis == 0 {
+        None
+    } else {
+        let v = vis - 1;
+        Some((v >> 18, v & 0x3FFFF))
+    }
+}
+
+/// Plinth's four single-pass deferred resolve render modes.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum RenderMode {
+    LitPbr,
+    ClayDirector,
+    CadWireframe,
+    FreestyleInk,
+}
+
+/// A screen-space triangle ready for visibility buffer rasterization and deferred resolve.
+/// Uses Reversed-Z depth convention (`1.0` = near plane, `0.0` = far plane).
+#[derive(Debug, Copy, Clone)]
+pub struct VisTri {
+    /// Draw call ID (14-bit).
+    pub draw_id: u32,
+    /// Triangle ID within the draw/scene (18-bit).
+    pub tri_id: u32,
+    /// Screen-space vertex positions `[sx, sy, z_rev, inv_w]`.
+    pub pos: [[f32; 4]; 3],
+    /// Vertex world-space normals (need not be unit length).
+    pub normals: [[f32; 3]; 3],
+    /// Vertex linear RGB albedo `[0.0, 1.0]`.
+    pub albedo: [[f32; 3]; 3],
+    /// PBR metallic factor `[0.0, 1.0]`.
+    pub metallic: f32,
+    /// PBR roughness factor `[0.0, 1.0]`.
+    pub roughness: f32,
+}
+
+impl VisTri {
+    /// Convenience constructor for screen-space triangles with uniform material properties.
+    #[inline]
+    pub fn from_screen(
+        draw_id: u32,
+        tri_id: u32,
+        pos: [[f32; 4]; 3],
+        normals: [[f32; 3]; 3],
+        albedo: [[f32; 3]; 3],
+        metallic: f32,
+        roughness: f32,
+    ) -> Self {
+        Self {
+            draw_id,
+            tri_id,
+            pos,
+            normals,
+            albedo,
+            metallic,
+            roughness,
+        }
+    }
+}
+
+/// Clips a clip-space triangle against the near plane (`w >= near_w`) using Sutherland-Hodgman.
+/// Returns 0, 1, or 2 screen-space `VisTri` instances with valid finite Reversed-Z depths.
+pub fn clip_and_project_tri(
+    draw_id: u32,
+    base_tri_id: u32,
+    clip_pos: [[f32; 4]; 3],
+    normals: [[f32; 3]; 3],
+    albedo: [[f32; 3]; 3],
+    metallic: f32,
+    roughness: f32,
+    width: usize,
+    height: usize,
+    near_w: f32,
+) -> Vec<VisTri> {
+    #[derive(Copy, Clone)]
+    struct ClipVert {
+        p: [f32; 4],
+        n: [f32; 3],
+        c: [f32; 3],
+    }
+
+    let input = [
+        ClipVert {
+            p: clip_pos[0],
+            n: normals[0],
+            c: albedo[0],
+        },
+        ClipVert {
+            p: clip_pos[1],
+            n: normals[1],
+            c: albedo[1],
+        },
+        ClipVert {
+            p: clip_pos[2],
+            n: normals[2],
+            c: albedo[2],
+        },
+    ];
+
+    let eps = near_w.max(1e-5);
+    let mut poly = [input[0]; 4];
+    let mut out_len = 0usize;
+
+    for i in 0..3 {
+        let a = input[i];
+        let b = input[(i + 1) % 3];
+        let da = a.p[3] - eps;
+        let db = b.p[3] - eps;
+        let a_in = da >= 0.0;
+        let b_in = db >= 0.0;
+
+        if a_in {
+            poly[out_len] = a;
+            out_len += 1;
+        }
+        if a_in != b_in {
+            let denom = da - db;
+            let t = if denom.abs() > 1e-12 {
+                (da / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let lerp = |u: f32, v: f32| u + (v - u) * t;
+            poly[out_len] = ClipVert {
+                p: [
+                    lerp(a.p[0], b.p[0]),
+                    lerp(a.p[1], b.p[1]),
+                    lerp(a.p[2], b.p[2]),
+                    lerp(a.p[3], b.p[3]).max(eps),
+                ],
+                n: [
+                    lerp(a.n[0], b.n[0]),
+                    lerp(a.n[1], b.n[1]),
+                    lerp(a.n[2], b.n[2]),
+                ],
+                c: [
+                    lerp(a.c[0], b.c[0]),
+                    lerp(a.c[1], b.c[1]),
+                    lerp(a.c[2], b.c[2]),
+                ],
+            };
+            out_len += 1;
+        }
+    }
+
+    if out_len < 3 {
+        return Vec::new();
+    }
+
+    let fw = width as f32;
+    let fh = height as f32;
+    let project = |v: ClipVert| -> [f32; 4] {
+        let inv_w = 1.0 / v.p[3].max(eps);
+        let ndc_x = v.p[0] * inv_w;
+        let ndc_y = v.p[1] * inv_w;
+        let ndc_z = (v.p[2] * inv_w).clamp(0.0, 1.0);
+        let sx = (ndc_x * 0.5 + 0.5) * fw;
+        let sy = (0.5 - ndc_y * 0.5) * fh;
+        [sx, sy, ndc_z, inv_w]
+    };
+
+    let mut tris = Vec::with_capacity(out_len - 2);
+    for i in 1..(out_len - 1) {
+        let v0 = poly[0];
+        let v1 = poly[i];
+        let v2 = poly[i + 1];
+        tris.push(VisTri {
+            draw_id,
+            tri_id: base_tri_id + (i as u32 - 1),
+            pos: [project(v0), project(v1), project(v2)],
+            normals: [v0.n, v1.n, v2.n],
+            albedo: [v0.c, v1.c, v2.c],
+            metallic,
+            roughness,
+        });
+    }
+    tris
+}
+
+/// R32Uint Visibility Framebuffer using Reversed-Z (`0.0` clear, `GREATER` test).
+pub struct VisFramebuffer {
+    pub width: usize,
+    pub height: usize,
+    pub vis_id: Vec<u32>,
+    pub depth: Vec<f32>,
+    pub rgb: Vec<u8>,
+}
+
+impl VisFramebuffer {
+    pub fn new(width: usize, height: usize) -> Self {
+        let count = width.checked_mul(height).expect("framebuffer size overflow");
+        Self {
+            width,
+            height,
+            vis_id: vec![0u32; count],
+            depth: vec![0.0f32; count],
+            rgb: vec![0u8; count.checked_mul(3).expect("rgb size overflow")],
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.vis_id.fill(0);
+        self.depth.fill(0.0);
+        self.rgb.fill(0);
+    }
+
+    /// Rasterizes `scene_tris` into the visibility buffer using runtime AVX2 dispatch
+    /// with 64x64 coarse tile binning and `std::thread::scope` parallelism across tile rows.
+    /// Falls back to `rasterize_visbuffer_scalar` when AVX2 is unavailable.
+    pub fn rasterize_visbuffer(&mut self, scene_tris: &[VisTri]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: runtime check confirms AVX2 support.
+                unsafe {
+                    self.rasterize_visbuffer_avx2_tiled(scene_tris);
+                }
+                return;
+            }
+        }
+        self.rasterize_visbuffer_scalar(scene_tris);
+    }
+
+    /// Bit-exact scalar reference rasterizer with top-left fill rule and `i64` edge setup.
+    pub fn rasterize_visbuffer_scalar(&mut self, scene_tris: &[VisTri]) {
+        let width = self.width;
+        let height = self.height;
+        if width == 0 || height == 0 || scene_tris.is_empty() {
+            return;
+        }
+
+        let setups: Vec<Option<TriSetup>> = scene_tris
+            .iter()
+            .map(|t| TriSetup::from_tri(t, width, height))
+            .collect();
+
+        for setup in setups.iter().flatten() {
+            for y in setup.min_y..=setup.max_y {
+                let py = y as i64;
+                let row_off = (y as usize) * width;
+                let mut e0 = setup.edge0_at(setup.min_x as i64, py);
+                let mut e1 = setup.edge1_at(setup.min_x as i64, py);
+                let mut e2 = setup.edge2_at(setup.min_x as i64, py);
+
+                for x in setup.min_x..=setup.max_x {
+                    let inside0 = e0 > 0 || (e0 == 0 && setup.tl0);
+                    let inside1 = e1 > 0 || (e1 == 0 && setup.tl1);
+                    let inside2 = e2 > 0 || (e2 == 0 && setup.tl2);
+                    if inside0 && inside1 && inside2 {
+                        let z = setup.eval_depth_scalar(x as f32 + 0.5, y as f32 + 0.5);
+                        let idx = row_off + x as usize;
+                        if z > self.depth[idx] {
+                            self.depth[idx] = z;
+                            self.vis_id[idx] = setup.vis_id;
+                        }
+                    }
+                    e0 += setup.a0;
+                    e1 += setup.a1;
+                    e2 += setup.a2;
+                }
+            }
+        }
+    }
+
+    /// AVX2 tiled rasterizer: 64x64 coarse tile bins, `std::thread::scope` parallel tile rows,
+    /// and 8x8 L1D-resident micro-tiles evaluating 8 pixels at a time via `i64` SIMD edge tests.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn rasterize_visbuffer_avx2_tiled(&mut self, scene_tris: &[VisTri]) {
+        let width = self.width;
+        let height = self.height;
+        if width == 0 || height == 0 || scene_tris.is_empty() {
+            return;
+        }
+
+        let setups: Vec<Option<TriSetup>> = scene_tris
+            .iter()
+            .map(|t| TriSetup::from_tri(t, width, height))
+            .collect();
+
+        let bins_x = (width + COARSE_TILE_SIZE - 1) / COARSE_TILE_SIZE;
+        let bins_y = (height + COARSE_TILE_SIZE - 1) / COARSE_TILE_SIZE;
+        let mut bins: Vec<TileBin> = (0..(bins_x * bins_y))
+            .map(|_| TileBin {
+                tri_indices: Vec::new(),
+            })
+            .collect();
+
+        for (i, opt) in setups.iter().enumerate() {
+            if let Some(s) = opt {
+                let bx0 = (s.min_x as usize) / COARSE_TILE_SIZE;
+                let by0 = (s.min_y as usize) / COARSE_TILE_SIZE;
+                let bx1 = ((s.max_x as usize) / COARSE_TILE_SIZE).min(bins_x - 1);
+                let by1 = ((s.max_y as usize) / COARSE_TILE_SIZE).min(bins_y - 1);
+                for by in by0..=by1 {
+                    for bx in bx0..=bx1 {
+                        bins[by * bins_x + bx].tri_indices.push(i as u32);
+                    }
+                }
+            }
+        }
+
+        let row_pixels = width * COARSE_TILE_SIZE;
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(bins_y.max(1));
+
+        let next_row = AtomicUsize::new(0);
+        let vis_chunks: Vec<&mut [u32]> = self.vis_id.chunks_mut(row_pixels).collect();
+        let depth_chunks: Vec<&mut [f32]> = self.depth.chunks_mut(row_pixels).collect();
+
+        // Split into per-row Mutex-free slices via scoped threads using disjoint row ownership.
+        struct RowPtr {
+            vis: *mut u32,
+            vis_len: usize,
+            depth: *mut f32,
+            depth_len: usize,
+        }
+        // SAFETY: Each tile row index `by` is claimed at most once via AtomicUsize::fetch_add,
+        // and chunks are strictly non-overlapping.
+        unsafe impl Send for RowPtr {}
+        unsafe impl Sync for RowPtr {}
+
+        let row_ptrs: Vec<RowPtr> = vis_chunks
+            .into_iter()
+            .zip(depth_chunks.into_iter())
+            .map(|(v, d)| RowPtr {
+                vis: v.as_mut_ptr(),
+                vis_len: v.len(),
+                depth: d.as_mut_ptr(),
+                depth_len: d.len(),
+            })
+            .collect();
+
+        let setups_ref = &setups;
+        let bins_ref = &bins;
+        let row_ptrs_ref = &row_ptrs;
+
+        std::thread::scope(|scope| {
+            for _ in 0..n_threads {
+                scope.spawn(|| loop {
+                    let by = next_row.fetch_add(1, Ordering::Relaxed);
+                    if by >= bins_y {
+                        break;
+                    }
+                    let y0 = by * COARSE_TILE_SIZE;
+                    let y1 = (y0 + COARSE_TILE_SIZE).min(height);
+                    let rp = &row_ptrs_ref[by];
+                    // SAFETY: Exclusive access to tile row `by` guaranteed by atomic counter.
+                    let vis_row = std::slice::from_raw_parts_mut(rp.vis, rp.vis_len);
+                    let depth_row = std::slice::from_raw_parts_mut(rp.depth, rp.depth_len);
+
+                    for bx in 0..bins_x {
+                        let bin = &bins_ref[by * bins_x + bx];
+                        if bin.tri_indices.is_empty() {
+                            continue;
+                        }
+                        let x0 = bx * COARSE_TILE_SIZE;
+                        let x1 = (x0 + COARSE_TILE_SIZE).min(width);
+
+                        for &tri_idx in &bin.tri_indices {
+                            if let Some(setup) = &setups_ref[tri_idx as usize] {
+                                let tx0 = x0.max(setup.min_x as usize);
+                                let ty0 = y0.max(setup.min_y as usize);
+                                let tx1 = x1.min(setup.max_x as usize + 1);
+                                let ty1 = y1.min(setup.max_y as usize + 1);
+
+                                let mut my = (ty0 / MICRO_TILE_SIZE) * MICRO_TILE_SIZE;
+                                while my < ty1 {
+                                    let my0 = my.max(ty0);
+                                    let my1 = (my + MICRO_TILE_SIZE).min(ty1);
+                                    let mut mx = (tx0 / MICRO_TILE_SIZE) * MICRO_TILE_SIZE;
+                                    while mx < tx1 {
+                                        let mx0 = mx.max(tx0);
+                                        let mx1 = (mx + MICRO_TILE_SIZE).min(tx1);
+                                        rasterize_microtile_avx2(
+                                            setup,
+                                            mx0,
+                                            my0,
+                                            mx1,
+                                            my1,
+                                            y0,
+                                            width,
+                                            vis_row,
+                                            depth_row,
+                                        );
+                                        mx += MICRO_TILE_SIZE;
+                                    }
+                                    my += MICRO_TILE_SIZE;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// Single-pass deferred resolve supporting all 4 Plinth render modes.
+    pub fn resolve_visbuffer(
+        &mut self,
+        scene_tris: &[VisTri],
+        mode: RenderMode,
+        sun_dir: [f32; 3],
+        sky_top: [f32; 3],
+        sky_horizon: [f32; 3],
+    ) {
+        let w = self.width;
+        let h = self.height;
+        if w == 0 || h == 0 {
+            return;
+        }
+
+        let sun = normalize3(sun_dir);
+        let fh = h.max(1) as f32;
+
+        // Build direct lookup from packed vis_id (or index by tri_id) via a flat table when small.
+        // We support arbitrary draw_id/tri_id by matching scene_tris[tri_id] fast path first.
+        let find_tri = |draw_id: u32, tri_id: u32| -> Option<&VisTri> {
+            if let Some(t) = scene_tris.get(tri_id as usize) {
+                if t.draw_id == draw_id && t.tri_id == tri_id {
+                    return Some(t);
+                }
+            }
+            scene_tris
+                .iter()
+                .find(|t| t.draw_id == draw_id && t.tri_id == tri_id)
+        };
+
+        for y in 0..h {
+            let sky_t = (1.0 - (y as f32 + 0.5) / fh).clamp(0.0, 1.0);
+            let sky_rgb = [
+                lerp(sky_horizon[0], sky_top[0], sky_t),
+                lerp(sky_horizon[1], sky_top[1], sky_t),
+                lerp(sky_horizon[2], sky_top[2], sky_t),
+            ];
+
+            for x in 0..w {
+                let idx = y * w + x;
+                let vis = self.vis_id[idx];
+                let out_idx = idx * 3;
+
+                let color = if vis == 0 {
+                    match mode {
+                        RenderMode::CadWireframe => [0.95, 0.96, 0.98],
+                        RenderMode::FreestyleInk => [0.96, 0.95, 0.92],
+                        RenderMode::LitPbr | RenderMode::ClayDirector => sky_rgb,
+                    }
+                } else if let Some((draw_id, tri_id)) = unpack_vis_id(vis) {
+                    if mode == RenderMode::FreestyleInk {
+                        let right = if x + 1 < w {
+                            self.vis_id[idx + 1]
+                        } else {
+                            vis
+                        };
+                        let down = if y + 1 < h {
+                            self.vis_id[idx + w]
+                        } else {
+                            vis
+                        };
+                        if vis != right || vis != down {
+                            [0.004, 0.004, 0.005]
+                        } else if let Some(tri) = find_tri(draw_id, tri_id) {
+                            let (l0, l1, l2) =
+                                perspective_barycentrics(tri, x as f32 + 0.5, y as f32 + 0.5);
+                            let n = normalize3(interp3(tri.normals, l0, l1, l2));
+                            let ndotl = dot3(n, sun).max(0.0);
+                            let toon = if ndotl > 0.65 {
+                                0.95
+                            } else if ndotl > 0.25 {
+                                0.72
+                            } else {
+                                0.48
+                            };
+                            [toon * 0.98, toon * 0.96, toon * 0.92]
+                        } else {
+                            [0.85, 0.85, 0.85]
+                        }
+                    } else if let Some(tri) = find_tri(draw_id, tri_id) {
+                        let (l0, l1, l2) =
+                            perspective_barycentrics(tri, x as f32 + 0.5, y as f32 + 0.5);
+                        let n = normalize3(interp3(tri.normals, l0, l1, l2));
+                        let base_albedo = interp3(tri.albedo, l0, l1, l2);
+
+                        match mode {
+                            RenderMode::LitPbr => {
+                                let ndotl = dot3(n, sun).max(0.0);
+                                let view = [0.0f32, 0.0, 1.0];
+                                let half_v = normalize3([
+                                    sun[0] + view[0],
+                                    sun[1] + view[1],
+                                    sun[2] + view[2],
+                                ]);
+                                let ndoth = dot3(n, half_v).max(0.0);
+                                let r = tri.roughness.clamp(0.05, 1.0);
+                                let spec_pow = (2.0 / (r * r) - 2.0).clamp(1.0, 256.0);
+                                let spec = ndoth.powf(spec_pow) * (0.04 + 0.96 * tri.metallic);
+                                let ambient = [
+                                    sky_rgb[0] * 0.22 + 0.05,
+                                    sky_rgb[1] * 0.22 + 0.05,
+                                    sky_rgb[2] * 0.22 + 0.05,
+                                ];
+                                let diff = (1.0 - tri.metallic) * ndotl;
+                                [
+                                    base_albedo[0] * (ambient[0] + diff) + spec,
+                                    base_albedo[1] * (ambient[1] + diff) + spec,
+                                    base_albedo[2] * (ambient[2] + diff) + spec,
+                                ]
+                            }
+                            RenderMode::ClayDirector => {
+                                let clay = [0.78f32, 0.74, 0.69];
+                                let wrap = ((dot3(n, sun) + 0.35) / 1.35).clamp(0.0, 1.0);
+                                let rim = (1.0 - n[2].abs()).powf(2.5) * 0.18;
+                                let shade = 0.20 + wrap * 0.72 + rim;
+                                [clay[0] * shade, clay[1] * shade, clay[2] * shade]
+                            }
+                            RenderMode::CadWireframe => {
+                                let edge_dist = l0.min(l1).min(l2);
+                                let wire_t = (1.0 - (edge_dist / 0.045).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                                let ndotl = dot3(n, sun).max(0.0);
+                                let fill = 0.72 + 0.20 * ndotl;
+                                let wire = [0.08f32, 0.11, 0.16];
+                                [
+                                    lerp(fill, wire[0], wire_t),
+                                    lerp(fill * 1.01, wire[1], wire_t),
+                                    lerp(fill * 1.03, wire[2], wire_t),
+                                ]
+                            }
+                            RenderMode::FreestyleInk => unreachable!(),
+                        }
+                    } else {
+                        sky_rgb
+                    }
+                } else {
+                    sky_rgb
+                };
+
+                self.rgb[out_idx] = to_srgb_u8(color[0]);
+                self.rgb[out_idx + 1] = to_srgb_u8(color[1]);
+                self.rgb[out_idx + 2] = to_srgb_u8(color[2]);
+            }
+        }
+    }
+}
+
+/// Coarse 64x64 screen tile bin holding triangle indices.
+pub struct TileBin {
+    pub tri_indices: Vec<u32>,
+}
+
+/// Precomputed integer edge setup for a triangle (4-bit subpixel precision, `i64` math).
+struct TriSetup {
+    vis_id: u32,
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+    // Pixel-stepped edge coefficients (delta per +1 px in X / Y)
+    a0: i64,
+    b0: i64,
+    c0: i64,
+    a1: i64,
+    b1: i64,
+    c1: i64,
+    a2: i64,
+    b2: i64,
+    c2: i64,
+    tl0: bool,
+    tl1: bool,
+    tl2: bool,
+    // Plane equation for Reversed-Z depth evaluation: z(x, y) = z0 + dz_dx * (x - p0x) + dz_dy * (y - p0y)
+    p0x: f32,
+    p0y: f32,
+    z0: f32,
+    dz_dx: f32,
+    dz_dy: f32,
+}
+
+impl TriSetup {
+    fn from_tri(tri: &VisTri, width: usize, height: usize) -> Option<Self> {
+        let sx = |i: usize| tri.pos[i][0];
+        let sy = |i: usize| tri.pos[i][1];
+        let sz = |i: usize| tri.pos[i][2];
+
+        for i in 0..3 {
+            if !sx(i).is_finite() || !sy(i).is_finite() || !sz(i).is_finite() {
+                return None;
+            }
+        }
+
+        let x0 = (sx(0) * SUBPIXEL_SCALE).round() as i64;
+        let y0 = (sy(0) * SUBPIXEL_SCALE).round() as i64;
+        let mut x1 = (sx(1) * SUBPIXEL_SCALE).round() as i64;
+        let mut y1 = (sy(1) * SUBPIXEL_SCALE).round() as i64;
+        let mut x2 = (sx(2) * SUBPIXEL_SCALE).round() as i64;
+        let mut y2 = (sy(2) * SUBPIXEL_SCALE).round() as i64;
+
+        let f0 = (sx(0), sy(0), sz(0));
+        let mut f1 = (sx(1), sy(1), sz(1));
+        let mut f2 = (sx(2), sy(2), sz(2));
+
+        let mut area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+        if area2 == 0 {
+            return None;
+        }
+        // Normalize winding so front-facing triangles always have positive signed area.
+        if area2 < 0 {
+            std::mem::swap(&mut x1, &mut x2);
+            std::mem::swap(&mut y1, &mut y2);
+            std::mem::swap(&mut f1, &mut f2);
+            area2 = -area2;
+        }
+        let _ = area2;
+
+        let bb_min_x = (x0.min(x1).min(x2) + (1 << SUBPIXEL_BITS) - 1) >> SUBPIXEL_BITS;
+        let bb_max_x = (x0.max(x1).max(x2) - 1) >> SUBPIXEL_BITS;
+        let bb_min_y = (y0.min(y1).min(y2) + (1 << SUBPIXEL_BITS) - 1) >> SUBPIXEL_BITS;
+        let bb_max_y = (y0.max(y1).max(y2) - 1) >> SUBPIXEL_BITS;
+
+        let min_x = bb_min_x.max(0) as i32;
+        let min_y = bb_min_y.max(0) as i32;
+        let max_x = bb_max_x.min(width as i64 - 1) as i32;
+        let max_y = bb_max_y.min(height as i64 - 1) as i32;
+        if min_x > max_x || min_y > max_y {
+            return None;
+        }
+
+        // Edge (v1 -> v2), (v2 -> v0), (v0 -> v1) evaluated at pixel center (x + 0.5, y + 0.5)
+        let half = (1i64 << (SUBPIXEL_BITS - 1)) as i64;
+        let scale = 1i64 << SUBPIXEL_BITS;
+
+        let make_edge = |ax: i64, ay: i64, bx: i64, by: i64| -> (i64, i64, i64, bool) {
+            let dx = bx - ax;
+            let dy = by - ay;
+            let a = -dy * scale;
+            let b = dx * scale;
+            // e(px, py) = (px * scale + half - ax) * dy - (py * scale + half - ay) * dx
+            //           = (-dy * scale) * px ... wait, keep sign consistent with positive area2:
+            // Positive inside for CCW (in screen-down Y, area2 = (x1-x0)*(y2-y0)-(y1-y0)*(x2-x0) > 0):
+            // edge(v0->v1, p) = (x1-x0)*(py-y0) - (y1-y0)*(px-x0)
+            let c = dx * (half - ay) - dy * (half - ax);
+            let is_top_left = (dy < 0) || (dy == 0 && dx > 0);
+            (a, b, c, is_top_left)
+        };
+
+        let (a0, b0, c0, tl0) = make_edge(x1, y1, x2, y2);
+        let (a1, b1, c1, tl1) = make_edge(x2, y2, x0, y0);
+        let (a2, b2, c2, tl2) = make_edge(x0, y0, x1, y1);
+
+        let fdx1 = f1.0 - f0.0;
+        let fdy1 = f1.1 - f0.1;
+        let fdz1 = f1.2 - f0.2;
+        let fdx2 = f2.0 - f0.0;
+        let fdy2 = f2.1 - f0.1;
+        let fdz2 = f2.2 - f0.2;
+        let farea = fdx1 * fdy2 - fdy1 * fdx2;
+        let (dz_dx, dz_dy) = if farea.abs() > 1e-12 {
+            let inv = 1.0 / farea;
+            (
+                (fdz1 * fdy2 - fdy1 * fdz2) * inv,
+                (fdx1 * fdz2 - fdz1 * fdx2) * inv,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        Some(Self {
+            vis_id: pack_vis_id(tri.draw_id, tri.tri_id),
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            a0,
+            b0,
+            c0,
+            a1,
+            b1,
+            c1,
+            a2,
+            b2,
+            c2,
+            tl0,
+            tl1,
+            tl2,
+            p0x: f0.0,
+            p0y: f0.1,
+            z0: f0.2,
+            dz_dx,
+            dz_dy,
+        })
+    }
+
+    #[inline]
+    fn edge0_at(&self, px: i64, py: i64) -> i64 {
+        self.a0 * px + self.b0 * py + self.c0
+    }
+    #[inline]
+    fn edge1_at(&self, px: i64, py: i64) -> i64 {
+        self.a1 * px + self.b1 * py + self.c1
+    }
+    #[inline]
+    fn edge2_at(&self, px: i64, py: i64) -> i64 {
+        self.a2 * px + self.b2 * py + self.c2
+    }
+    #[inline]
+    fn eval_depth_scalar(&self, px: f32, py: f32) -> f32 {
+        let z = (self.z0 + self.dz_dx * (px - self.p0x)) + self.dz_dy * (py - self.p0y);
+        if z.is_finite() {
+            z.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Evaluates an 8x8 micro-tile using AVX2 64-bit integer edge tests (2 x 4-lane passes per row)
+/// for guaranteed overflow-free 4K accuracy and bit-exact parity with scalar.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rasterize_microtile_avx2(
+    setup: &TriSetup,
+    mx0: usize,
+    my0: usize,
+    mx1: usize,
+    my1: usize,
+    tile_row_y0: usize,
+    width: usize,
+    vis_row: &mut [u32],
+    depth_row: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let a0_v = _mm256_set1_epi64x(setup.a0);
+    let a1_v = _mm256_set1_epi64x(setup.a1);
+    let a2_v = _mm256_set1_epi64x(setup.a2);
+    let thr0 = _mm256_set1_epi64x(if setup.tl0 { -1 } else { 0 });
+    let thr1 = _mm256_set1_epi64x(if setup.tl1 { -1 } else { 0 });
+    let thr2 = _mm256_set1_epi64x(if setup.tl2 { -1 } else { 0 });
+    let step4_0 = _mm256_set1_epi64x(setup.a0 * 4);
+    let step4_1 = _mm256_set1_epi64x(setup.a1 * 4);
+    let step4_2 = _mm256_set1_epi64x(setup.a2 * 4);
+
+    let lane_offs = _mm256_setr_epi64x(0, 1, 2, 3);
+    let dz_dx_v = _mm256_set1_ps(setup.dz_dx);
+    let dz_dy_v = _mm256_set1_ps(setup.dz_dy);
+    let z0_v = _mm256_set1_ps(setup.z0);
+    let p0x_v = _mm256_set1_ps(setup.p0x);
+    let p0y_v = _mm256_set1_ps(setup.p0y);
+    let zero_f = _mm256_set1_ps(0.0);
+    let one_f = _mm256_set1_ps(1.0);
+    let x_offs_f = _mm256_setr_ps(0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5);
+
+    let base_x = mx0 as i64;
+    let base_xf = mx0 as f32;
+
+    for y in my0..my1 {
+        let py = y as i64;
+        let row_off = (y - tile_row_y0) * width;
+
+        // Evaluate 8 consecutive pixels starting at `mx0`: two 4-lane i64 AVX2 vectors.
+        let e0_start = _mm256_add_epi64(
+            _mm256_set1_epi64x(setup.edge0_at(base_x, py)),
+            _mm256_mullo_epi64_avx2_compat(a0_v, lane_offs),
+        );
+        let e1_start = _mm256_add_epi64(
+            _mm256_set1_epi64x(setup.edge1_at(base_x, py)),
+            _mm256_mullo_epi64_avx2_compat(a1_v, lane_offs),
+        );
+        let e2_start = _mm256_add_epi64(
+            _mm256_set1_epi64x(setup.edge2_at(base_x, py)),
+            _mm256_mullo_epi64_avx2_compat(a2_v, lane_offs),
+        );
+
+        let m_lo = _mm256_and_si256(
+            _mm256_and_si256(
+                _mm256_cmpgt_epi64(e0_start, thr0),
+                _mm256_cmpgt_epi64(e1_start, thr1),
+            ),
+            _mm256_cmpgt_epi64(e2_start, thr2),
+        );
+        let lo_bits = _mm256_movemask_pd(_mm256_castsi256_pd(m_lo)) as u32;
+
+        let e0_hi = _mm256_add_epi64(e0_start, step4_0);
+        let e1_hi = _mm256_add_epi64(e1_start, step4_1);
+        let e2_hi = _mm256_add_epi64(e2_start, step4_2);
+        let m_hi = _mm256_and_si256(
+            _mm256_and_si256(
+                _mm256_cmpgt_epi64(e0_hi, thr0),
+                _mm256_cmpgt_epi64(e1_hi, thr1),
+            ),
+            _mm256_cmpgt_epi64(e2_hi, thr2),
+        );
+        let hi_bits = _mm256_movemask_pd(_mm256_castsi256_pd(m_hi)) as u32;
+
+        let mut cov_mask = (lo_bits | (hi_bits << 4)) & 0xFF;
+        let valid_count = (mx1 - mx0).min(8);
+        if valid_count < 8 {
+            cov_mask &= (1u32 << valid_count) - 1;
+        }
+        if cov_mask == 0 {
+            continue;
+        }
+
+        // Exact IEEE-754 mul+add order matching `eval_depth_scalar` (no FMA contraction mismatch).
+        let px_v = _mm256_add_ps(_mm256_set1_ps(base_xf), x_offs_f);
+        let py_v = _mm256_set1_ps(y as f32 + 0.5);
+        let dx_v = _mm256_sub_ps(px_v, p0x_v);
+        let dy_v = _mm256_sub_ps(py_v, p0y_v);
+        let zx_v = _mm256_add_ps(z0_v, _mm256_mul_ps(dz_dx_v, dx_v));
+        let z_v = _mm256_add_ps(zx_v, _mm256_mul_ps(dz_dy_v, dy_v));
+        let z_clamped = _mm256_min_ps(_mm256_max_ps(z_v, zero_f), one_f);
+
+        let mut z_arr = [0.0f32; 8];
+        _mm256_storeu_ps(z_arr.as_mut_ptr(), z_clamped);
+
+        while cov_mask != 0 {
+            let bit = cov_mask.trailing_zeros() as usize;
+            cov_mask &= cov_mask - 1;
+            let z = z_arr[bit];
+            let z = if z.is_finite() { z } else { 0.0 };
+            let idx = row_off + mx0 + bit;
+            if z > depth_row[idx] {
+                depth_row[idx] = z;
+                vis_row[idx] = setup.vis_id;
+            }
+        }
+    }
+}
+
+/// AVX2 lacks a single `mullo_epi64` instruction (AVX-512DQ only).
+/// Multiplies `a` by lane offsets `[0, 1, 2, 3]` using exact shifts/adds.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn _mm256_mullo_epi64_avx2_compat(
+    a: std::arch::x86_64::__m256i,
+    _offs: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let v = _mm256_extract_epi64(a, 0);
+    _mm256_setr_epi64x(0, v, v.wrapping_mul(2), v.wrapping_mul(3))
+}
+
+/// Intel MSOC-style Masked Hierarchical-Z tile representing 32x8 screen pixels (96 bytes, 32 B aligned).
+#[repr(C, align(32))]
+#[derive(Debug, Copy, Clone)]
+pub struct MaskedHiZTile {
+    pub z_max0: [f32; 8],
+    pub z_max1: [f32; 8],
+    pub mask: [u32; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<MaskedHiZTile>() == 96);
+const _: () = assert!(std::mem::align_of::<MaskedHiZTile>() == 32);
+
+impl Default for MaskedHiZTile {
+    fn default() -> Self {
+        Self {
+            z_max0: [0.0; 8],
+            z_max1: [0.0; 8],
+            mask: [0u32; 8],
+        }
+    }
+}
+
+/// Screen-space conservative Masked Hi-Z occlusion buffer (Reversed-Z: `1.0` near, `0.0` far).
+pub struct MaskedHiZBuffer {
+    pub width: usize,
+    pub height: usize,
+    pub tiles_x: usize,
+    pub tiles_y: usize,
+    pub tiles: Vec<MaskedHiZTile>,
+}
+
+impl MaskedHiZBuffer {
+    pub fn new(width: usize, height: usize) -> Self {
+        let tiles_x = (width + HIZ_TILE_W - 1) / HIZ_TILE_W;
+        let tiles_y = (height + HIZ_TILE_H - 1) / HIZ_TILE_H;
+        Self {
+            width,
+            height,
+            tiles_x,
+            tiles_y,
+            tiles: vec![MaskedHiZTile::default(); tiles_x * tiles_y],
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.tiles.fill(MaskedHiZTile::default());
+    }
+
+    /// Conservatively rasterizes an occluder screen-space AABB with farthest depth `z_occluder`
+    /// (in Reversed-Z, smaller depth is farther; pass the minimum depth of the occluder face).
+    pub fn rasterize_occluder_aabb(
+        &mut self,
+        min_x: i32,
+        min_y: i32,
+        max_x: i32,
+        max_y: i32,
+        z_occluder: f32,
+    ) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
+        let x0 = min_x.max(0) as usize;
+        let y0 = min_y.max(0) as usize;
+        let x1 = max_x.min(self.width as i32 - 1);
+        let y1 = max_y.min(self.height as i32 - 1);
+        if x1 < x0 as i32 || y1 < y0 as i32 {
+            return;
+        }
+        let x1 = x1 as usize;
+        let y1 = y1 as usize;
+        let z = z_occluder.clamp(0.0, 1.0);
+
+        let tx0 = x0 / HIZ_TILE_W;
+        let tx1 = x1 / HIZ_TILE_W;
+        let ty0 = y0 / HIZ_TILE_H;
+        let ty1 = y1 / HIZ_TILE_H;
+
+        for ty in ty0..=ty1 {
+            let tile_py0 = ty * HIZ_TILE_H;
+            let ry0 = y0.max(tile_py0) - tile_py0;
+            let ry1 = y1.min(tile_py0 + HIZ_TILE_H - 1) - tile_py0;
+
+            for tx in tx0..=tx1 {
+                let tile_px0 = tx * HIZ_TILE_W;
+                let rx0 = x0.max(tile_px0) - tile_px0;
+                let rx1 = x1.min(tile_px0 + HIZ_TILE_W - 1) - tile_px0;
+                let row_mask = range_bitmask_u32(rx0, rx1);
+                let tile = &mut self.tiles[ty * self.tiles_x + tx];
+
+                for r in ry0..=ry1 {
+                    if row_mask == u32::MAX {
+                        if z > tile.z_max0[r] {
+                            tile.z_max0[r] = z;
+                            tile.z_max1[r] = z;
+                            tile.mask[r] = u32::MAX;
+                        }
+                    } else {
+                        let prev_mask = tile.mask[r];
+                        let new_mask = prev_mask | row_mask;
+                        if prev_mask == 0 {
+                            tile.z_max1[r] = z;
+                        } else {
+                            tile.z_max1[r] = tile.z_max1[r].min(z);
+                        }
+                        tile.mask[r] = new_mask;
+                        if new_mask == u32::MAX {
+                            tile.z_max0[r] = tile.z_max0[r].max(tile.z_max1[r]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if the screen-space AABB with closest depth `z_box_max` (largest Z in
+    /// Reversed-Z) is conservatively occluded by previously rasterized occluders.
+    pub fn is_aabb_occluded(
+        &self,
+        min_x: i32,
+        min_y: i32,
+        max_x: i32,
+        max_y: i32,
+        z_box_max: f32,
+    ) -> bool {
+        if self.width == 0 || self.height == 0 {
+            return false;
+        }
+        let x0 = min_x.max(0) as usize;
+        let y0 = min_y.max(0) as usize;
+        let x1 = max_x.min(self.width as i32 - 1);
+        let y1 = max_y.min(self.height as i32 - 1);
+        if x1 < x0 as i32 || y1 < y0 as i32 {
+            return false;
+        }
+        let x1 = x1 as usize;
+        let y1 = y1 as usize;
+
+        let tx0 = x0 / HIZ_TILE_W;
+        let tx1 = x1 / HIZ_TILE_W;
+        let ty0 = y0 / HIZ_TILE_H;
+        let ty1 = y1 / HIZ_TILE_H;
+
+        for ty in ty0..=ty1 {
+            let tile_py0 = ty * HIZ_TILE_H;
+            let ry0 = y0.max(tile_py0) - tile_py0;
+            let ry1 = y1.min(tile_py0 + HIZ_TILE_H - 1) - tile_py0;
+
+            for tx in tx0..=tx1 {
+                let tile_px0 = tx * HIZ_TILE_W;
+                let rx0 = x0.max(tile_px0) - tile_px0;
+                let rx1 = x1.min(tile_px0 + HIZ_TILE_W - 1) - tile_px0;
+                let query_mask = range_bitmask_u32(rx0, rx1);
+                let tile = &self.tiles[ty * self.tiles_x + tx];
+
+                for r in ry0..=ry1 {
+                    if (tile.mask[r] & query_mask) != query_mask {
+                        return false;
+                    }
+                    let eff_z = if tile.mask[r] == u32::MAX {
+                        tile.z_max0[r]
+                    } else {
+                        tile.z_max1[r]
+                    };
+                    if z_box_max > eff_z {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+#[inline]
+fn range_bitmask_u32(x0: usize, x1: usize) -> u32 {
+    let width = x1 - x0 + 1;
+    if width >= 32 {
+        u32::MAX
+    } else {
+        ((1u32 << width) - 1) << x0
+    }
+}
+
+#[inline]
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len2 = dot3(v, v);
+    if len2 > 1e-12 && len2.is_finite() {
+        let inv = 1.0 / len2.sqrt();
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+#[inline]
+fn interp3(v: [[f32; 3]; 3], l0: f32, l1: f32, l2: f32) -> [f32; 3] {
+    [
+        v[0][0] * l0 + v[1][0] * l1 + v[2][0] * l2,
+        v[0][1] * l0 + v[1][1] * l1 + v[2][1] * l2,
+        v[0][2] * l0 + v[1][2] * l1 + v[2][2] * l2,
+    ]
+}
+
+#[inline]
+fn perspective_barycentrics(tri: &VisTri, px: f32, py: f32) -> (f32, f32, f32) {
+    let (x0, y0) = (tri.pos[0][0], tri.pos[0][1]);
+    let (x1, y1) = (tri.pos[1][0], tri.pos[1][1]);
+    let (x2, y2) = (tri.pos[2][0], tri.pos[2][1]);
+    let denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
+    if denom.abs() < 1e-12 || !denom.is_finite() {
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+    }
+    let inv_d = 1.0 / denom;
+    let b0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) * inv_d;
+    let b1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) * inv_d;
+    let b2 = 1.0 - b0 - b1;
+
+    let w0 = tri.pos[0][3].max(1e-6);
+    let w1 = tri.pos[1][3].max(1e-6);
+    let w2 = tri.pos[2][3].max(1e-6);
+    let p0 = b0 * w0;
+    let p1 = b1 * w1;
+    let p2 = b2 * w2;
+    let sum = p0 + p1 + p2;
+    if sum.abs() < 1e-12 || !sum.is_finite() {
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+    }
+    let inv_s = 1.0 / sum;
+    (
+        (p0 * inv_s).clamp(0.0, 1.0),
+        (p1 * inv_s).clamp(0.0, 1.0),
+        (p2 * inv_s).clamp(0.0, 1.0),
+    )
+}
+
+#[inline]
+fn to_srgb_u8(linear: f32) -> u8 {
+    let x = if linear.is_finite() {
+        linear.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let srgb = if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_scene() -> Vec<VisTri> {
+        vec![
+            // Large background quad (draw 0, tri 0 & 1)
+            VisTri::from_screen(
+                0,
+                0,
+                [
+                    [10.0, 10.0, 0.35, 0.5],
+                    [150.0, 10.0, 0.35, 0.5],
+                    [150.0, 110.0, 0.35, 0.5],
+                ],
+                [[0.0, 0.0, 1.0]; 3],
+                [[0.75, 0.25, 0.20]; 3],
+                0.1,
+                0.5,
+            ),
+            VisTri::from_screen(
+                0,
+                1,
+                [
+                    [10.0, 10.0, 0.35, 0.5],
+                    [150.0, 110.0, 0.35, 0.5],
+                    [10.0, 110.0, 0.35, 0.5],
+                ],
+                [[0.0, 0.0, 1.0]; 3],
+                [[0.70, 0.30, 0.22]; 3],
+                0.1,
+                0.5,
+            ),
+            // Overlapping closer triangle (draw 1, tri 2) spanning 64x64 bin borders
+            VisTri::from_screen(
+                1,
+                2,
+                [
+                    [45.0, 20.0, 0.72, 0.9],
+                    [120.0, 85.0, 0.65, 0.8],
+                    [30.0, 95.0, 0.78, 1.0],
+                ],
+                [
+                    [0.0, 0.4, 0.92],
+                    [0.5, 0.2, 0.84],
+                    [-0.4, 0.1, 0.91],
+                ],
+                [
+                    [0.15, 0.55, 0.88],
+                    [0.20, 0.80, 0.40],
+                    [0.95, 0.75, 0.20],
+                ],
+                0.6,
+                0.25,
+            ),
+            // Shared-edge neighbor to test top-left fill rule (no double-write or cracks)
+            VisTri::from_screen(
+                2,
+                3,
+                [
+                    [120.0, 20.0, 0.55, 0.7],
+                    [180.0, 20.0, 0.55, 0.7],
+                    [180.0, 80.0, 0.55, 0.7],
+                ],
+                [[0.0, 0.3, 0.95]; 3],
+                [[0.6, 0.6, 0.8]; 3],
+                0.0,
+                0.7,
+            ),
+            // Negative-winding (clockwise) triangle to test winding normalization
+            VisTri::from_screen(
+                3,
+                4,
+                [
+                    [100.0, 15.0, 0.50, 0.7],
+                    [100.0, 60.0, 0.50, 0.7],
+                    [145.0, 15.0, 0.50, 0.7],
+                ],
+                [[0.2, 0.2, 0.95]; 3],
+                [[0.9, 0.4, 0.1]; 3],
+                0.2,
+                0.4,
+            ),
+        ]
+    }
+
+    #[test]
+    fn test_pack_unpack_vis_id() {
+        assert_eq!(unpack_vis_id(0), None);
+        for &(d, t) in &[(0, 0), (1, 42), (16383, 0), (0, 262143), (1234, 98765)] {
+            let p = pack_vis_id(d, t);
+            assert_ne!(p, 0);
+            assert_eq!(unpack_vis_id(p), Some((d, t)));
+        }
+    }
+
+    #[test]
+    fn test_avx2_scalar_bit_exact_parity() {
+        let scene = make_scene();
+        let w = 200;
+        let h = 130;
+
+        let mut fb_scalar = VisFramebuffer::new(w, h);
+        fb_scalar.rasterize_visbuffer_scalar(&scene);
+
+        let mut fb_avx2 = VisFramebuffer::new(w, h);
+        fb_avx2.rasterize_visbuffer(&scene);
+
+        let covered = fb_scalar.vis_id.iter().filter(|&&v| v != 0).count();
+        assert!(covered > 5000, "expected substantial coverage, got {covered}");
+        assert_eq!(
+            fb_scalar.vis_id, fb_avx2.vis_id,
+            "vis_id mismatch between scalar and AVX2 rasterizer"
+        );
+        assert_eq!(
+            fb_scalar.depth, fb_avx2.depth,
+            "depth mismatch between scalar and AVX2 rasterizer"
+        );
+    }
+
+    #[test]
+    fn test_all_four_render_modes_and_near_plane_clip() {
+        let mut scene = make_scene();
+        // Add a triangle straddling the near plane (w < 0 on one vertex)
+        let clipped = clip_and_project_tri(
+            4,
+            10,
+            [
+                [-0.5, -0.5, 0.9, 1.0],
+                [0.8, 0.2, 1.2, -0.4],
+                [0.0, 0.7, 0.5, 1.5],
+            ],
+            [[0.0, 0.0, 1.0]; 3],
+            [[0.3, 0.9, 0.5]; 3],
+            0.3,
+            0.35,
+            200,
+            130,
+            0.05,
+        );
+        assert!(!clipped.is_empty(), "near-plane clip must produce geometry");
+        scene.extend(clipped);
+
+        let sun = [0.4, 0.7, 0.55];
+        let sky_top = [0.12, 0.28, 0.65];
+        let sky_horizon = [0.75, 0.82, 0.92];
+
+        for mode in [
+            RenderMode::LitPbr,
+            RenderMode::ClayDirector,
+            RenderMode::CadWireframe,
+            RenderMode::FreestyleInk,
+        ] {
+            let mut fb = VisFramebuffer::new(200, 130);
+            fb.rasterize_visbuffer(&scene);
+            fb.resolve_visbuffer(&scene, mode, sun, sky_top, sky_horizon);
+
+            let nonzero = fb.rgb.iter().filter(|&&b| b > 0).count();
+            assert!(nonzero > 1000, "mode {:?} produced empty image", mode);
+
+            let unique_vals: std::collections::HashSet<u8> = fb.rgb.iter().copied().collect();
+            assert!(
+                unique_vals.len() > 2,
+                "mode {:?} lacked shading/edge contrast",
+                mode
+            );
+        }
+
+        // Verify FreestyleInk explicitly writes dark ink pixels on object discontinuities
+        let mut fb_ink = VisFramebuffer::new(200, 130);
+        fb_ink.rasterize_visbuffer(&scene);
+        fb_ink.resolve_visbuffer(&scene, RenderMode::FreestyleInk, sun, sky_top, sky_horizon);
+        let dark_ink_pixels = fb_ink
+            .rgb
+            .chunks_exact(3)
+            .filter(|c| c[0] < 30 && c[1] < 30 && c[2] < 30)
+            .count();
+        assert!(
+            dark_ink_pixels > 50,
+            "expected FreestyleInk edges, got {dark_ink_pixels}"
+        );
+    }
+
+    #[test]
+    fn test_masked_hiz_conservative_occlusion() {
+        let mut hiz = MaskedHiZBuffer::new(320, 160);
+        // Large occluder covering [0..=191, 0..=95] at Reversed-Z depth 0.70
+        hiz.rasterize_occluder_aabb(0, 0, 191, 95, 0.70);
+
+        // Box strictly behind (z = 0.50 < 0.70) and inside occluder -> occluded
+        assert!(hiz.is_aabb_occluded(16, 16, 120, 64, 0.50));
+        // Box in front of occluder (z = 0.85 > 0.70) -> visible
+        assert!(!hiz.is_aabb_occluded(16, 16, 120, 64, 0.85));
+        // Box partially sticking out past occluder -> visible (conservative)
+        assert!(!hiz.is_aabb_occluded(16, 16, 220, 64, 0.50));
+        // Box completely outside occluder -> visible
+        assert!(!hiz.is_aabb_occluded(224, 100, 300, 140, 0.20));
+
+        // Partial tile occluder: must NOT claim full-tile occlusion when uncovered bits exist
+        let mut hiz2 = MaskedHiZBuffer::new(64, 16);
+        hiz2.rasterize_occluder_aabb(4, 0, 20, 7, 0.80);
+        assert!(hiz2.is_aabb_occluded(8, 2, 16, 6, 0.50));
+        assert!(!hiz2.is_aabb_occluded(0, 2, 16, 6, 0.50));
+    }
+}
