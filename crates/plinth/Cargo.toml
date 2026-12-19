@@ -1,0 +1,18 @@
+[package]
+name = "plinth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust, zero-external-crate headless 3D virtual-set and parametric architectural CAD engine facade"
+
+[dependencies]
+plinth-core = { path = "../plinth-core" }
+plinth-botany = { path = "../plinth-botany" }
+plinth-strokes = { path = "../plinth-strokes" }
+plinth-lint = { path = "../plinth-lint" }
+plinth-arch = { path = "../plinth-arch" }
+plinth-cam = { path = "../plinth-cam" }
+plinth-vehicle = { path = "../plinth-vehicle" }
+plinth-actor = { path = "../plinth-actor" }
+plinth-render = { path = "../plinth-render" }
+plinth-mcp = { path = "../plinth-mcp" }

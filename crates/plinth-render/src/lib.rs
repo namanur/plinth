@@ -1,6 +1,9 @@
 //! Plinth Render: zero-dependency, Chrome-less pure-Rust CPU PBR rasterizer.
 //! Outputs RGB24 frames ready to pipe directly to `ffmpeg -f rawvideo -pix_fmt rgb24`.
 
+pub mod revz_ibl;
+pub mod visbuf_avx2;
+
 use plinth_core::{Scene, Vec3};
 
 const NEAR: f32 = 0.15;

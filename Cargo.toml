@@ -10,6 +10,8 @@ members = [
     "crates/plinth-vehicle",
     "crates/plinth-actor",
     "crates/plinth-render",
+    "crates/plinth-mcp",
+    "crates/plinth",
     "crates/plinth-cli",
 ]
 
