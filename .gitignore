@@ -7,3 +7,5 @@ out/
 viewer/demo_room.glb
 viewer/demo_strokes.json
 viewer/demo_audit.json
+viewer/*.glb
+viewer/*.json

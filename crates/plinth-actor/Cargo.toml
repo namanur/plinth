@@ -1,0 +1,9 @@
+[package]
+name = "plinth-actor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Anatomically proportioned articulated humanoid character with procedural walk cycle, door-open reach, and car-entry seating animation."
+
+[dependencies]
+plinth-core = { path = "../plinth-core" }

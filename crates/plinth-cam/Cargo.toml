@@ -1,0 +1,9 @@
+[package]
+name = "plinth-cam"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Declarative cinema CameraRig verbs, dual-spline camera/lookAt shot lists, LookRig lighting spec, and camera-path wall-occlusion linter."
+
+[dependencies]
+plinth-core = { path = "../plinth-core" }
