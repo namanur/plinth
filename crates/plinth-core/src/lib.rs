@@ -1,5 +1,7 @@
 //! Plinth Core: pure-Rust, zero-dependency, Y-up meter 3D geometry & glTF 2.0 kernel.
 
+pub mod plinthbin;
+
 pub mod glb;
 
 use std::f64::consts::PI;
