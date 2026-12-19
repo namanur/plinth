@@ -1,0 +1,8 @@
+[package]
+name = "plinth-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-crate Merkle incremental scene DAG, TigerStyle arena telemetry, and persistent Unix-socket MCP daemon for Plinth"
+
+[dependencies]
