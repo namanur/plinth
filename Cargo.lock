@@ -3,6 +3,22 @@
 version = 4
 
 [[package]]
+name = "plinth"
+version = "0.3.0"
+dependencies = [
+ "plinth-actor",
+ "plinth-arch",
+ "plinth-botany",
+ "plinth-cam",
+ "plinth-core",
+ "plinth-lint",
+ "plinth-mcp",
+ "plinth-render",
+ "plinth-strokes",
+ "plinth-vehicle",
+]
+
+[[package]]
 name = "plinth-actor"
 version = "0.3.0"
 dependencies = [
