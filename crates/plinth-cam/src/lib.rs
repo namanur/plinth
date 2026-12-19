@@ -2,6 +2,8 @@
 //! shot lists, LookRig lighting spec, camera-path clearance/occlusion linting,
 //! and deterministic JSON export.
 
+pub mod bvh_ray8;
+
 use plinth_core::{Aabb, PartRole, Scene, Vec3};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
