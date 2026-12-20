@@ -322,7 +322,7 @@ impl TriBvh {
         node_idx
     }
 
-    fn first_flush(&self, tris: &[Tri], ta: &Tri, eps: f64) -> Option<(Vec3, String)> {
+    fn first_flush(&self, tris: &[Tri], ta: &Tri, eps: f64) -> Option<Vec3> {
         if self.nodes.is_empty() {
             return None;
         }
@@ -348,30 +348,8 @@ impl TriBvh {
                 let s = node.left as usize;
                 let e = s + node.count as usize;
                 for &idx in &self.indices[s..e] {
-                    let tb = &tris[idx as usize];
-                    let dot = ta.n.dot(tb.n);
-                    if dot < 0.9999 {
-                        continue;
-                    }
-                    let offset = (ta.n.dot(tb.p[0]) - ta.d).abs();
-                    if offset > FLUSH_NORMAL_OFFSET {
-                        continue;
-                    }
-                    if ta.aabb_max.x < tb.aabb_min.x - eps
-                        || tb.aabb_max.x < ta.aabb_min.x - eps
-                        || ta.aabb_max.y < tb.aabb_min.y - eps
-                        || tb.aabb_max.y < ta.aabb_min.y - eps
-                        || ta.aabb_max.z < tb.aabb_min.z - eps
-                        || tb.aabb_max.z < ta.aabb_min.z - eps
-                    {
-                        continue;
-                    }
-                    let drop = dominant_drop_axis(ta.n);
-                    let pa = project_tri(&ta.p, drop);
-                    let pb = project_tri(&tb.p, drop);
-                    if triangles_overlap_2d(&pa, &pb) {
-                        let nudge = ta.n.scale(FLUSH_NUDGE);
-                        return Some((nudge, format!("normal offset {:.6} m", offset)));
+                    if let Some(nudge) = tris_are_flush(ta, &tris[idx as usize], eps) {
+                        return Some(nudge);
                     }
                 }
             } else {
@@ -470,29 +448,8 @@ fn check_flush_faces_with_boxes(
             'outer: for &ia in &a_cand {
                 let ta = &a_tris[ia as usize];
                 for &ib in &b_cand {
-                    let tb = &b_tris[ib as usize];
-                    let dot = ta.n.dot(tb.n);
-                    if dot < 0.9999 {
-                        continue;
-                    }
-                    let offset = (ta.n.dot(tb.p[0]) - ta.d).abs();
-                    if offset > FLUSH_NORMAL_OFFSET {
-                        continue;
-                    }
-                    if ta.aabb_max.x < tb.aabb_min.x - eps
-                        || tb.aabb_max.x < ta.aabb_min.x - eps
-                        || ta.aabb_max.y < tb.aabb_min.y - eps
-                        || tb.aabb_max.y < ta.aabb_min.y - eps
-                        || ta.aabb_max.z < tb.aabb_min.z - eps
-                        || tb.aabb_max.z < ta.aabb_min.z - eps
-                    {
-                        continue;
-                    }
-                    let drop = dominant_drop_axis(ta.n);
-                    let pa = project_tri(&ta.p, drop);
-                    let pb = project_tri(&tb.p, drop);
-                    if triangles_overlap_2d(&pa, &pb) {
-                        hit = Some((ta.n.scale(FLUSH_NUDGE), format!("normal offset {:.6} m", offset)));
+                    if let Some(nudge) = tris_are_flush(ta, &b_tris[ib as usize], eps) {
+                        hit = Some(nudge);
                         break 'outer;
                     }
                 }
@@ -502,15 +459,15 @@ fn check_flush_faces_with_boxes(
             let bvh = TriBvh::build(b_tris, b_cand.clone());
             let mut hit = None;
             for &ia in &a_cand {
-                if let Some(res) = bvh.first_flush(b_tris, &a_tris[ia as usize], eps) {
-                    hit = Some(res);
+                if let Some(nudge) = bvh.first_flush(b_tris, &a_tris[ia as usize], eps) {
+                    hit = Some(nudge);
                     break;
                 }
             }
             hit
         };
 
-        if let Some((nudge, _msg)) = found {
+        if let Some(nudge) = found {
             let a = &scene.parts[i];
             let b = &scene.parts[j];
             issues.push(LintIssue {
@@ -524,6 +481,34 @@ fn check_flush_faces_with_boxes(
                 nudge: Some(nudge),
             });
         }
+    }
+}
+
+fn tris_are_flush(ta: &Tri, tb: &Tri, eps: f64) -> Option<Vec3> {
+    let dot = ta.n.dot(tb.n);
+    if dot < 0.9999 {
+        return None;
+    }
+    let offset = (ta.n.dot(tb.p[0]) - ta.d).abs();
+    if offset > FLUSH_NORMAL_OFFSET {
+        return None;
+    }
+    if ta.aabb_max.x < tb.aabb_min.x - eps
+        || tb.aabb_max.x < ta.aabb_min.x - eps
+        || ta.aabb_max.y < tb.aabb_min.y - eps
+        || tb.aabb_max.y < ta.aabb_min.y - eps
+        || ta.aabb_max.z < tb.aabb_min.z - eps
+        || tb.aabb_max.z < ta.aabb_min.z - eps
+    {
+        return None;
+    }
+    let drop = dominant_drop_axis(ta.n);
+    let pa = project_tri(&ta.p, drop);
+    let pb = project_tri(&tb.p, drop);
+    if triangles_overlap_2d(&pa, &pb) {
+        Some(ta.n.scale(FLUSH_NUDGE))
+    } else {
+        None
     }
 }
 

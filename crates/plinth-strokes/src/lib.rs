@@ -431,12 +431,7 @@ fn compute_arc_t(points: &[Vec3]) -> Vec<f32> {
         return vec![0.0];
     }
     if n == 2 {
-        let len_sq = points[1].sub(points[0]).len_sq();
-        return if len_sq > 1e-24 {
-            vec![0.0, 1.0]
-        } else {
-            vec![0.0, 1.0]
-        };
+        return vec![0.0, 1.0];
     }
     let mut t = vec![0.0f32; n];
     let mut cum = 0.0f64;

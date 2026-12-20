@@ -14,6 +14,10 @@ pub const MICRO_TILE_SIZE: usize = 8;
 /// Subpixel fixed-point precision bits (1/16 px). Keeps 4K coordinates well inside i64.
 const SUBPIXEL_BITS: i32 = 4;
 const SUBPIXEL_SCALE: f32 = (1 << SUBPIXEL_BITS) as f32;
+/// Maximum absolute screen-space coordinate (2^24 px) accepted by integer edge setup.
+/// Quantized coordinates fit in [-2^28, 2^28], keeping `|a|, |b| <= 2^33`, `|a*3| <= 3*2^33`,
+/// and `|c| <= 2^58` well inside `i64`.
+const MAX_GUARD_COORD: f32 = 16_777_216.0;
 
 /// 256-byte (2,048-bit) coarse-tile occlusion mask for 64x64 screen tiles.
 /// Bit layout: `bit_idx = ty * tiles_x + tx` (`word = bit_idx >> 6`, `bit = bit_idx & 63`).
@@ -177,29 +181,36 @@ pub fn clip_and_project_tri(
             out_len += 1;
         }
         if a_in != b_in {
-            let denom = da - db;
+            // Canonicalize edge direction (inside -> outside) so adjacent triangles
+            // sharing a clipped edge produce bit-identical intersection vertices.
+            let (v_in, d_in, v_out, d_out) = if a_in {
+                (a, da, b, db)
+            } else {
+                (b, db, a, da)
+            };
+            let denom = d_in - d_out;
             let t = if denom.abs() > 1e-12 {
-                (da / denom).clamp(0.0, 1.0)
+                (d_in / denom).clamp(0.0, 1.0)
             } else {
                 0.0
             };
             let lerp = |u: f32, v: f32| u + (v - u) * t;
             poly[out_len] = ClipVert {
                 p: [
-                    lerp(a.p[0], b.p[0]),
-                    lerp(a.p[1], b.p[1]),
-                    lerp(a.p[2], b.p[2]),
-                    lerp(a.p[3], b.p[3]).max(eps),
+                    lerp(v_in.p[0], v_out.p[0]),
+                    lerp(v_in.p[1], v_out.p[1]),
+                    lerp(v_in.p[2], v_out.p[2]),
+                    lerp(v_in.p[3], v_out.p[3]).max(eps),
                 ],
                 n: [
-                    lerp(a.n[0], b.n[0]),
-                    lerp(a.n[1], b.n[1]),
-                    lerp(a.n[2], b.n[2]),
+                    lerp(v_in.n[0], v_out.n[0]),
+                    lerp(v_in.n[1], v_out.n[1]),
+                    lerp(v_in.n[2], v_out.n[2]),
                 ],
                 c: [
-                    lerp(a.c[0], b.c[0]),
-                    lerp(a.c[1], b.c[1]),
-                    lerp(a.c[2], b.c[2]),
+                    lerp(v_in.c[0], v_out.c[0]),
+                    lerp(v_in.c[1], v_out.c[1]),
+                    lerp(v_in.c[2], v_out.c[2]),
                 ],
             };
             out_len += 1;
@@ -405,10 +416,7 @@ impl VisFramebuffer {
                         let mut e2 = setup.edge2_at(rx0 as i64, py);
 
                         for x in rx0..rx1 {
-                            let inside0 = e0 > 0 || (e0 == 0 && setup.tl0);
-                            let inside1 = e1 > 0 || (e1 == 0 && setup.tl1);
-                            let inside2 = e2 > 0 || (e2 == 0 && setup.tl2);
-                            if inside0 && inside1 && inside2 {
+                            if (e0 | e1 | e2) >= 0 {
                                 let z = setup.eval_depth_scalar(x as f32 + 0.5, y as f32 + 0.5);
                                 let idx = row_off + x;
                                 if z > self.depth[idx] {
@@ -1501,7 +1509,8 @@ struct TriSetup {
     min_y: i32,
     max_x: i32,
     max_y: i32,
-    // Pixel-stepped edge coefficients (delta per +1 px in X / Y)
+    // Pixel-stepped edge coefficients with top-left fill bias baked into `c`
+    // so every pixel center is inside iff `e0 >= 0 && e1 >= 0 && e2 >= 0` (`(e0 | e1 | e2) >= 0`).
     a0: i64,
     b0: i64,
     c0: i64,
@@ -1511,9 +1520,6 @@ struct TriSetup {
     a2: i64,
     b2: i64,
     c2: i64,
-    tl0: bool,
-    tl1: bool,
-    tl2: bool,
     // Plane equation for Reversed-Z depth evaluation: z(x, y) = z0 + dz_dx * (x - p0x) + dz_dy * (y - p0y)
     p0x: f32,
     p0y: f32,
@@ -1529,7 +1535,15 @@ impl TriSetup {
         let sz = |i: usize| tri.pos[i][2];
 
         for i in 0..3 {
-            if !sx(i).is_finite() || !sy(i).is_finite() || !sz(i).is_finite() {
+            let x = sx(i);
+            let y = sy(i);
+            let z = sz(i);
+            if !x.is_finite()
+                || !y.is_finite()
+                || !z.is_finite()
+                || x.abs() > MAX_GUARD_COORD
+                || y.abs() > MAX_GUARD_COORD
+            {
                 return None;
             }
         }
@@ -1545,7 +1559,8 @@ impl TriSetup {
         let mut f1 = (sx(1), sy(1), sz(1));
         let mut f2 = (sx(2), sy(2), sz(2));
 
-        let mut area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+        let mut area2: i128 = (x1 as i128 - x0 as i128) * (y2 as i128 - y0 as i128)
+            - (y1 as i128 - y0 as i128) * (x2 as i128 - x0 as i128);
         if area2 == 0 {
             return None;
         }
@@ -1556,42 +1571,71 @@ impl TriSetup {
             std::mem::swap(&mut f1, &mut f2);
             area2 = -area2;
         }
-        let _ = area2;
+        i64::try_from(area2).ok()?;
 
-        let bb_min_x = (x0.min(x1).min(x2) + (1 << SUBPIXEL_BITS) - 1) >> SUBPIXEL_BITS;
-        let bb_max_x = (x0.max(x1).max(x2) - 1) >> SUBPIXEL_BITS;
-        let bb_min_y = (y0.min(y1).min(y2) + (1 << SUBPIXEL_BITS) - 1) >> SUBPIXEL_BITS;
-        let bb_max_y = (y0.max(y1).max(y2) - 1) >> SUBPIXEL_BITS;
+        // Exact pixel-center bounding box:
+        //   px * 16 + 8 >= min_x  <=>  px >= ceil((min_x - 8) / 16) = (min_x + 7) >> 4
+        //   px * 16 + 8 <= max_x  <=>  px <= floor((max_x - 8) / 16) = (max_x - 8) >> 4
+        let half = 1i64 << (SUBPIXEL_BITS - 1);
+        let bb_min_x = (x0.min(x1).min(x2) + half - 1) >> SUBPIXEL_BITS;
+        let bb_max_x = (x0.max(x1).max(x2) - half) >> SUBPIXEL_BITS;
+        let bb_min_y = (y0.min(y1).min(y2) + half - 1) >> SUBPIXEL_BITS;
+        let bb_max_y = (y0.max(y1).max(y2) - half) >> SUBPIXEL_BITS;
 
-        let min_x = bb_min_x.max(0) as i32;
-        let min_y = bb_min_y.max(0) as i32;
-        let max_x = bb_max_x.min(width as i64 - 1) as i32;
-        let max_y = bb_max_y.min(height as i64 - 1) as i32;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        debug_assert!(width <= i32::MAX as usize && height <= i32::MAX as usize);
+        let max_w = width as i64 - 1;
+        let max_h = height as i64 - 1;
+        if bb_min_x > max_w || bb_max_x < 0 || bb_min_y > max_h || bb_max_y < 0 {
+            return None;
+        }
+
+        let min_x = bb_min_x.clamp(0, max_w) as i32;
+        let min_y = bb_min_y.clamp(0, max_h) as i32;
+        let max_x = bb_max_x.clamp(0, max_w) as i32;
+        let max_y = bb_max_y.clamp(0, max_h) as i32;
         if min_x > max_x || min_y > max_y {
             return None;
         }
 
-        // Edge (v1 -> v2), (v2 -> v0), (v0 -> v1) evaluated at pixel center (x + 0.5, y + 0.5)
-        let half = (1i64 << (SUBPIXEL_BITS - 1)) as i64;
-        let scale = 1i64 << SUBPIXEL_BITS;
+        // Edge (v1 -> v2), (v2 -> v0), (v0 -> v1) evaluated at pixel center (px * 16 + 8, py * 16 + 8)
+        // with top-left fill-rule bias baked directly into `c` (computed in i128, checked into i64).
+        let scale = 1i128 << SUBPIXEL_BITS;
+        let half128 = half as i128;
 
-        let make_edge = |ax: i64, ay: i64, bx: i64, by: i64| -> (i64, i64, i64, bool) {
-            let dx = bx - ax;
-            let dy = by - ay;
-            let a = -dy * scale;
-            let b = dx * scale;
-            // e(px, py) = (px * scale + half - ax) * dy - (py * scale + half - ay) * dx
-            //           = (-dy * scale) * px ... wait, keep sign consistent with positive area2:
-            // Positive inside for CCW (in screen-down Y, area2 = (x1-x0)*(y2-y0)-(y1-y0)*(x2-x0) > 0):
-            // edge(v0->v1, p) = (x1-x0)*(py-y0) - (y1-y0)*(px-x0)
-            let c = dx * (half - ay) - dy * (half - ax);
-            let is_top_left = (dy < 0) || (dy == 0 && dx > 0);
-            (a, b, c, is_top_left)
+        let make_edge = |ax: i64, ay: i64, bx: i64, by: i64| -> Option<(i64, i64, i64)> {
+            let dx = bx as i128 - ax as i128;
+            let dy = by as i128 - ay as i128;
+            let a = i64::try_from(-dy * scale).ok()?;
+            let b = i64::try_from(dx * scale).ok()?;
+            let is_tl = (dy < 0) || (dy == 0 && dx > 0);
+            let bias: i128 = if is_tl { 0 } else { -1 };
+            let c128 = dx * (half128 - ay as i128) - dy * (half128 - ax as i128) + bias;
+            let c = i64::try_from(c128).ok()?;
+            a.checked_mul(4)?;
+            Some((a, b, c))
         };
 
-        let (a0, b0, c0, tl0) = make_edge(x1, y1, x2, y2);
-        let (a1, b1, c1, tl1) = make_edge(x2, y2, x0, y0);
-        let (a2, b2, c2, tl2) = make_edge(x0, y0, x1, y1);
+        let (a0, b0, c0) = make_edge(x1, y1, x2, y2)?;
+        let (a1, b1, c1) = make_edge(x2, y2, x0, y0)?;
+        let (a2, b2, c2) = make_edge(x0, y0, x1, y1)?;
+
+        let corner_fits = |a: i64, b: i64, c: i64| -> bool {
+            for px in [min_x as i64, max_x as i64] {
+                for py in [min_y as i64, max_y as i64] {
+                    let v = (a as i128) * (px as i128) + (b as i128) * (py as i128) + (c as i128);
+                    if i64::try_from(v).is_err() {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        if !corner_fits(a0, b0, c0) || !corner_fits(a1, b1, c1) || !corner_fits(a2, b2, c2) {
+            return None;
+        }
 
         let fdx1 = f1.0 - f0.0;
         let fdy1 = f1.1 - f0.1;
@@ -1625,9 +1669,6 @@ impl TriSetup {
             a2,
             b2,
             c2,
-            tl0,
-            tl1,
-            tl2,
             p0x: f0.0,
             p0y: f0.1,
             z0: f0.2,
@@ -1674,30 +1715,27 @@ fn tri_trivially_accepts_rect(
     let y_lo = ty0 as i64;
     let y_hi = (ty1 - 1) as i64;
 
-    let thr0 = if setup.tl0 { -1i64 } else { 0i64 };
     let e0_00 = setup.edge0_at(x_lo, y_lo);
     let e0_dx = setup.a0 * (x_hi - x_lo);
     let e0_dy = setup.b0 * (y_hi - y_lo);
     let e0_min = e0_00.min(e0_00 + e0_dx).min(e0_00 + e0_dy).min(e0_00 + e0_dx + e0_dy);
-    if e0_min <= thr0 {
+    if e0_min < 0 {
         return false;
     }
 
-    let thr1 = if setup.tl1 { -1i64 } else { 0i64 };
     let e1_00 = setup.edge1_at(x_lo, y_lo);
     let e1_dx = setup.a1 * (x_hi - x_lo);
     let e1_dy = setup.b1 * (y_hi - y_lo);
     let e1_min = e1_00.min(e1_00 + e1_dx).min(e1_00 + e1_dy).min(e1_00 + e1_dx + e1_dy);
-    if e1_min <= thr1 {
+    if e1_min < 0 {
         return false;
     }
 
-    let thr2 = if setup.tl2 { -1i64 } else { 0i64 };
     let e2_00 = setup.edge2_at(x_lo, y_lo);
     let e2_dx = setup.a2 * (x_hi - x_lo);
     let e2_dy = setup.b2 * (y_hi - y_lo);
     let e2_min = e2_00.min(e2_00 + e2_dx).min(e2_00 + e2_dy).min(e2_00 + e2_dx + e2_dy);
-    e2_min > thr2
+    e2_min >= 0
 }
 
 /// Tight AVX2 depth-test loop for a trivially-accepted rectangle inside a coarse tile.
@@ -1725,17 +1763,16 @@ unsafe fn rasterize_rect_depthtest_avx2(
     let one_f = _mm256_set1_ps(1.0);
     let vis_v = _mm256_set1_epi32(setup.vis_id as i32);
     let x_offs_f = _mm256_setr_ps(0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5);
-    let step8_dx = _mm256_mul_ps(dz_dx_v, _mm256_set1_ps(8.0));
-
-    let dx0_v = _mm256_sub_ps(_mm256_add_ps(_mm256_set1_ps(tx0 as f32), x_offs_f), p0x_v);
-    let z_base_x = _mm256_add_ps(z0_v, _mm256_mul_ps(dz_dx_v, dx0_v));
 
     for y in ty0..ty1 {
         let row_off = (y - tile_row_y0) * width;
         let dy_v = _mm256_sub_ps(_mm256_set1_ps(y as f32 + 0.5), p0y_v);
-        let mut z_v = _mm256_add_ps(z_base_x, _mm256_mul_ps(dz_dy_v, dy_v));
+        let z_dy_v = _mm256_mul_ps(dz_dy_v, dy_v);
         let mut x = tx0;
         while x + 8 <= tx1 {
+            // Compute dx directly per 8-px block to match scalar depth bit-for-bit.
+            let dx_v = _mm256_sub_ps(_mm256_add_ps(_mm256_set1_ps(x as f32), x_offs_f), p0x_v);
+            let z_v = _mm256_add_ps(_mm256_add_ps(z0_v, _mm256_mul_ps(dz_dx_v, dx_v)), z_dy_v);
             let z_clamped = _mm256_min_ps(_mm256_max_ps(z_v, zero_f), one_f);
             let idx = row_off + x;
             let cur_d = _mm256_loadu_ps(depth_row.as_ptr().add(idx));
@@ -1747,7 +1784,6 @@ unsafe fn rasterize_rect_depthtest_avx2(
                 let new_v = _mm256_blendv_epi8(cur_v, vis_v, _mm256_castps_si256(gt_mask));
                 _mm256_storeu_si256(vis_row.as_mut_ptr().add(idx) as *mut __m256i, new_v);
             }
-            z_v = _mm256_add_ps(z_v, step8_dx);
             x += 8;
         }
         while x < tx1 {
@@ -1782,16 +1818,12 @@ unsafe fn rasterize_microtile_avx2(
     let y_lo = my0 as i64;
     let y_hi = (my1 - 1) as i64;
 
-    let thr0_s = if setup.tl0 { -1i64 } else { 0i64 };
-    let thr1_s = if setup.tl1 { -1i64 } else { 0i64 };
-    let thr2_s = if setup.tl2 { -1i64 } else { 0i64 };
-
     // Linear edge functions achieve their extrema at the 4 corners of the axis-aligned micro-tile.
     let e0_00 = setup.edge0_at(x_lo, y_lo);
     let e0_dx = setup.a0 * (x_hi - x_lo);
     let e0_dy = setup.b0 * (y_hi - y_lo);
     let e0_max = e0_00.max(e0_00 + e0_dx).max(e0_00 + e0_dy).max(e0_00 + e0_dx + e0_dy);
-    if e0_max <= thr0_s {
+    if e0_max < 0 {
         return;
     }
     let e0_min = e0_00.min(e0_00 + e0_dx).min(e0_00 + e0_dy).min(e0_00 + e0_dx + e0_dy);
@@ -1800,7 +1832,7 @@ unsafe fn rasterize_microtile_avx2(
     let e1_dx = setup.a1 * (x_hi - x_lo);
     let e1_dy = setup.b1 * (y_hi - y_lo);
     let e1_max = e1_00.max(e1_00 + e1_dx).max(e1_00 + e1_dy).max(e1_00 + e1_dx + e1_dy);
-    if e1_max <= thr1_s {
+    if e1_max < 0 {
         return;
     }
     let e1_min = e1_00.min(e1_00 + e1_dx).min(e1_00 + e1_dy).min(e1_00 + e1_dx + e1_dy);
@@ -1809,7 +1841,7 @@ unsafe fn rasterize_microtile_avx2(
     let e2_dx = setup.a2 * (x_hi - x_lo);
     let e2_dy = setup.b2 * (y_hi - y_lo);
     let e2_max = e2_00.max(e2_00 + e2_dx).max(e2_00 + e2_dy).max(e2_00 + e2_dx + e2_dy);
-    if e2_max <= thr2_s {
+    if e2_max < 0 {
         return;
     }
     let e2_min = e2_00.min(e2_00 + e2_dx).min(e2_00 + e2_dy).min(e2_00 + e2_dx + e2_dy);
@@ -1828,8 +1860,8 @@ unsafe fn rasterize_microtile_avx2(
 
     let valid_count = (mx1 - mx0).min(8);
 
-    // Trivial-accept fast path: every pixel in this micro-tile is strictly inside all 3 edges.
-    if e0_min > thr0_s && e1_min > thr1_s && e2_min > thr2_s {
+    // Trivial-accept fast path: every pixel in this micro-tile satisfies all 3 biased edges >= 0.
+    if e0_min >= 0 && e1_min >= 0 && e2_min >= 0 {
         let vis_v = _mm256_set1_epi32(setup.vis_id as i32);
         if valid_count == 8 {
             for y in my0..my1 {
@@ -1872,32 +1904,29 @@ unsafe fn rasterize_microtile_avx2(
         return;
     }
 
-    // Partial/edge micro-tile: step 64-bit integer edges incrementally across rows.
-    let a0_v = _mm256_set1_epi64x(setup.a0);
-    let a1_v = _mm256_set1_epi64x(setup.a1);
-    let a2_v = _mm256_set1_epi64x(setup.a2);
-    let thr0 = _mm256_set1_epi64x(thr0_s);
-    let thr1 = _mm256_set1_epi64x(thr1_s);
-    let thr2 = _mm256_set1_epi64x(thr2_s);
+    // Partial/edge micro-tile: step 64-bit biased edges incrementally across rows.
+    // Every pixel is inside iff `(e0 | e1 | e2) >= 0` (sign bit 0).
     let step4_0 = _mm256_set1_epi64x(setup.a0 * 4);
     let step4_1 = _mm256_set1_epi64x(setup.a1 * 4);
     let step4_2 = _mm256_set1_epi64x(setup.a2 * 4);
     let b0_v = _mm256_set1_epi64x(setup.b0);
     let b1_v = _mm256_set1_epi64x(setup.b1);
     let b2_v = _mm256_set1_epi64x(setup.b2);
-    let lane_offs = _mm256_setr_epi64x(0, 1, 2, 3);
 
+    debug_assert!(setup.a0.checked_mul(3).is_some());
+    debug_assert!(setup.a1.checked_mul(3).is_some());
+    debug_assert!(setup.a2.checked_mul(3).is_some());
     let mut e0_start = _mm256_add_epi64(
         _mm256_set1_epi64x(e0_00),
-        _mm256_mullo_epi64_avx2_compat(a0_v, lane_offs),
+        _mm256_setr_epi64x(0, setup.a0, setup.a0 * 2, setup.a0 * 3),
     );
     let mut e1_start = _mm256_add_epi64(
         _mm256_set1_epi64x(e1_00),
-        _mm256_mullo_epi64_avx2_compat(a1_v, lane_offs),
+        _mm256_setr_epi64x(0, setup.a1, setup.a1 * 2, setup.a1 * 3),
     );
     let mut e2_start = _mm256_add_epi64(
         _mm256_set1_epi64x(e2_00),
-        _mm256_mullo_epi64_avx2_compat(a2_v, lane_offs),
+        _mm256_setr_epi64x(0, setup.a2, setup.a2 * 2, setup.a2 * 3),
     );
     let valid_mask = if valid_count < 8 {
         (1u32 << valid_count) - 1
@@ -1906,28 +1935,16 @@ unsafe fn rasterize_microtile_avx2(
     };
 
     for y in my0..my1 {
-        let m_lo = _mm256_and_si256(
-            _mm256_and_si256(
-                _mm256_cmpgt_epi64(e0_start, thr0),
-                _mm256_cmpgt_epi64(e1_start, thr1),
-            ),
-            _mm256_cmpgt_epi64(e2_start, thr2),
-        );
-        let lo_bits = _mm256_movemask_pd(_mm256_castsi256_pd(m_lo)) as u32;
+        let or_lo = _mm256_or_si256(_mm256_or_si256(e0_start, e1_start), e2_start);
+        let lo_bits = (!_mm256_movemask_pd(_mm256_castsi256_pd(or_lo))) & 0xF;
 
         let e0_hi = _mm256_add_epi64(e0_start, step4_0);
         let e1_hi = _mm256_add_epi64(e1_start, step4_1);
         let e2_hi = _mm256_add_epi64(e2_start, step4_2);
-        let m_hi = _mm256_and_si256(
-            _mm256_and_si256(
-                _mm256_cmpgt_epi64(e0_hi, thr0),
-                _mm256_cmpgt_epi64(e1_hi, thr1),
-            ),
-            _mm256_cmpgt_epi64(e2_hi, thr2),
-        );
-        let hi_bits = _mm256_movemask_pd(_mm256_castsi256_pd(m_hi)) as u32;
+        let or_hi = _mm256_or_si256(_mm256_or_si256(e0_hi, e1_hi), e2_hi);
+        let hi_bits = (!_mm256_movemask_pd(_mm256_castsi256_pd(or_hi))) & 0xF;
 
-        let mut cov_mask = (lo_bits | (hi_bits << 4)) & valid_mask;
+        let mut cov_mask = ((lo_bits | (hi_bits << 4)) as u32) & valid_mask;
         if cov_mask != 0 {
             let row_off = (y - tile_row_y0) * width + mx0;
             let dy_v = _mm256_sub_ps(_mm256_set1_ps(y as f32 + 0.5), p0y_v);
@@ -1951,20 +1968,6 @@ unsafe fn rasterize_microtile_avx2(
         e1_start = _mm256_add_epi64(e1_start, b1_v);
         e2_start = _mm256_add_epi64(e2_start, b2_v);
     }
-}
-
-/// AVX2 lacks a single `mullo_epi64` instruction (AVX-512DQ only).
-/// Multiplies `a` by lane offsets `[0, 1, 2, 3]` using exact shifts/adds.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn _mm256_mullo_epi64_avx2_compat(
-    a: std::arch::x86_64::__m256i,
-    _offs: std::arch::x86_64::__m256i,
-) -> std::arch::x86_64::__m256i {
-    use std::arch::x86_64::*;
-    let v = _mm256_extract_epi64(a, 0);
-    _mm256_setr_epi64x(0, v, v.wrapping_mul(2), v.wrapping_mul(3))
 }
 
 #[inline]
@@ -2346,5 +2349,340 @@ mod tests {
         let mut fb_fresh_sky = VisFramebuffer::new(w, h);
         fb_fresh_sky.render_scene(&[], RenderMode::LitPbr, sun, sky_top, sky_horizon);
         assert_eq!(fb.rgb, fb_fresh_sky.rgb, "stale pixel ghosting detected on sky-only unmask");
+    }
+
+    #[test]
+    fn test_rotated_quad_360_watertight_no_cracks_or_double_writes() {
+        let w = 128usize;
+        let h = 128usize;
+        let centers: [(f32, f32); 4] = [
+            (64.0, 64.0),
+            (64.2, 64.2),
+            (64.5, 64.5),
+            (64.73, 64.19),
+        ];
+        let half_side = 24.0f32;
+        let mut fb0 = VisFramebuffer::new_vis_only(w, h);
+        let mut fb1 = VisFramebuffer::new_vis_only(w, h);
+        let mut fb_avx2 = VisFramebuffer::new_vis_only(w, h);
+        let mut fb_scalar = VisFramebuffer::new_vis_only(w, h);
+
+        let quant = |v: f32| (v * SUBPIXEL_SCALE).round() as i128;
+        let edge_val = |a: (i128, i128), b: (i128, i128), px: i128, py: i128| -> i128 {
+            (b.0 - a.0) * (py - a.1) - (b.1 - a.1) * (px - a.0)
+        };
+        let make_tri = |draw_id: u32, tri_id: u32, a: (f32, f32), b: (f32, f32), c: (f32, f32)| {
+            VisTri::from_screen(
+                draw_id,
+                tri_id,
+                [
+                    [a.0, a.1, 0.5, 1.0],
+                    [b.0, b.1, 0.5, 1.0],
+                    [c.0, c.1, 0.5, 1.0],
+                ],
+                [[0.0, 0.0, 1.0]; 3],
+                [[0.8, 0.5, 0.3]; 3],
+                0.0,
+                0.5,
+            )
+        };
+
+        let mut total_interior_checked = 0usize;
+        for &(cx, cy) in &centers {
+            for deg in 0..360 {
+                let rad = (deg as f32).to_radians();
+                let (s, c) = rad.sin_cos();
+                let rot = |lx: f32, ly: f32| (cx + lx * c - ly * s, cy + lx * s + ly * c);
+                // CW order in Y-down screen space so signed area > 0.
+                let p0 = rot(-half_side, -half_side);
+                let p1 = rot(half_side, -half_side);
+                let p2 = rot(half_side, half_side);
+                let p3 = rot(-half_side, half_side);
+                let q = [
+                    (quant(p0.0), quant(p0.1)),
+                    (quant(p1.0), quant(p1.1)),
+                    (quant(p2.0), quant(p2.1)),
+                    (quant(p3.0), quant(p3.1)),
+                ];
+
+                for flip_second in [false, true] {
+                    let t0 = make_tri(0, 0, p0, p1, p2);
+                    let t1 = if flip_second {
+                        make_tri(1, 1, p0, p3, p2)
+                    } else {
+                        make_tri(1, 1, p0, p2, p3)
+                    };
+
+                    fb0.clear_vis_depth();
+                    fb1.clear_vis_depth();
+                    fb_avx2.clear_vis_depth();
+                    fb_scalar.clear_vis_depth();
+                    fb0.rasterize_visbuffer(&[t0]);
+                    fb1.rasterize_visbuffer(&[t1]);
+                    fb_avx2.rasterize_visbuffer(&[t0, t1]);
+                    fb_scalar.rasterize_visbuffer_scalar(&[t0, t1]);
+
+                    let bx0 = (q.iter().map(|v| v.0).min().unwrap() >> SUBPIXEL_BITS).max(0) as usize;
+                    let bx1 = ((q.iter().map(|v| v.0).max().unwrap() >> SUBPIXEL_BITS) + 1).min(w as i128) as usize;
+                    let by0 = (q.iter().map(|v| v.1).min().unwrap() >> SUBPIXEL_BITS).max(0) as usize;
+                    let by1 = ((q.iter().map(|v| v.1).max().unwrap() >> SUBPIXEL_BITS) + 1).min(h as i128) as usize;
+
+                    for y in by0..by1 {
+                        let py = (y as i128) * 16 + 8;
+                        let row = y * w;
+                        for x in bx0..bx1 {
+                            let idx = row + x;
+                            let v0 = if fb0.tile_gen[(y / 64) * fb0.bins_x + (x / 64)] == fb0.frame_gen {
+                                fb0.vis_id[idx]
+                            } else {
+                                0
+                            };
+                            let v1 = if fb1.tile_gen[(y / 64) * fb1.bins_x + (x / 64)] == fb1.frame_gen {
+                                fb1.vis_id[idx]
+                            } else {
+                                0
+                            };
+                            let va = if fb_avx2.tile_gen[(y / 64) * fb_avx2.bins_x + (x / 64)] == fb_avx2.frame_gen {
+                                fb_avx2.vis_id[idx]
+                            } else {
+                                0
+                            };
+                            let vs = if fb_scalar.tile_gen[(y / 64) * fb_scalar.bins_x + (x / 64)] == fb_scalar.frame_gen {
+                                fb_scalar.vis_id[idx]
+                            } else {
+                                0
+                            };
+                            let da = if fb_avx2.tile_gen[(y / 64) * fb_avx2.bins_x + (x / 64)] == fb_avx2.frame_gen {
+                                fb_avx2.depth[idx]
+                            } else {
+                                0.0
+                            };
+                            let ds = if fb_scalar.tile_gen[(y / 64) * fb_scalar.bins_x + (x / 64)] == fb_scalar.frame_gen {
+                                fb_scalar.depth[idx]
+                            } else {
+                                0.0
+                            };
+
+                            assert_eq!(va, vs, "vis_id parity mismatch at ({x},{y}) c=({cx},{cy}) deg={deg} flip={flip_second}");
+                            assert_eq!(da.to_bits(), ds.to_bits(), "depth parity mismatch at ({x},{y}) c=({cx},{cy}) deg={deg} flip={flip_second}");
+                            assert!(
+                                !(v0 != 0 && v1 != 0),
+                                "shared-diagonal double-write at ({x},{y}) c=({cx},{cy}) deg={deg} flip={flip_second}"
+                            );
+
+                            let px = (x as i128) * 16 + 8;
+                            let inside_strict = edge_val(q[0], q[1], px, py) > 0
+                                && edge_val(q[1], q[2], px, py) > 0
+                                && edge_val(q[2], q[3], px, py) > 0
+                                && edge_val(q[3], q[0], px, py) > 0;
+                            if inside_strict {
+                                total_interior_checked += 1;
+                                assert_ne!(
+                                    va, 0,
+                                    "interior crack at ({x},{y}) c=({cx},{cy}) deg={deg} flip={flip_second}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(total_interior_checked > 1_000_000);
+    }
+
+    #[test]
+    fn test_4k_guardband_edge_no_overflow() {
+        let w = 3840usize;
+        let h = 2160usize;
+        let quad = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            [
+                VisTri::from_screen(
+                    0,
+                    0,
+                    [[x0, y0, 0.4, 1.0], [x1, y0, 0.4, 1.0], [x1, y1, 0.4, 1.0]],
+                    [[0.0, 0.0, 1.0]; 3],
+                    [[0.5, 0.6, 0.7]; 3],
+                    0.0,
+                    0.5,
+                ),
+                VisTri::from_screen(
+                    1,
+                    1,
+                    [[x0, y0, 0.4, 1.0], [x1, y1, 0.4, 1.0], [x0, y1, 0.4, 1.0]],
+                    [[0.0, 0.0, 1.0]; 3],
+                    [[0.5, 0.7, 0.6]; 3],
+                    0.0,
+                    0.5,
+                ),
+            ]
+        };
+
+        // 1. Full-screen 4K diagonal quad: 0 cracks, 0 double-writes, scalar == AVX2.
+        let fs = quad(0.0, 0.0, w as f32, h as f32);
+        let mut fb_avx = VisFramebuffer::new_vis_only(w, h);
+        let mut fb_sca = VisFramebuffer::new_vis_only(w, h);
+        fb_avx.rasterize_visbuffer(&fs);
+        fb_sca.rasterize_visbuffer_scalar(&fs);
+        assert!(fb_avx.vis_id.iter().all(|&v| v != 0), "4K diagonal quad had a crack");
+        assert_eq!(fb_avx.vis_id, fb_sca.vis_id);
+        assert_eq!(fb_avx.depth, fb_sca.depth);
+
+        // 2. Huge offscreen guard-band ground quad (|e| ~= 25.6e9 ~= 11.9x i32::MAX).
+        let gb = quad(-8000.3, -4000.2, 12000.7, 6000.9);
+        fb_avx.clear_vis_depth();
+        fb_sca.clear_vis_depth();
+        fb_avx.rasterize_visbuffer(&gb);
+        fb_sca.rasterize_visbuffer_scalar(&gb);
+        assert!(fb_avx.vis_id.iter().all(|&v| v != 0), "guard-band quad had a crack");
+        assert_eq!(fb_avx.vis_id, fb_sca.vis_id);
+        assert_eq!(fb_avx.depth, fb_sca.depth);
+
+        // 3. Adversarial offscreen +/-3e9 and non-finite triangles: 0 coverage, 0 panic.
+        let bad = [
+            VisTri::from_screen(
+                2,
+                0,
+                [
+                    [3.0e9, 10.0, 0.5, 1.0],
+                    [3.0e9 + 100.0, 10.0, 0.5, 1.0],
+                    [3.0e9, 110.0, 0.5, 1.0],
+                ],
+                [[0.0, 0.0, 1.0]; 3],
+                [[1.0, 0.0, 0.0]; 3],
+                0.0,
+                0.5,
+            ),
+            VisTri::from_screen(
+                2,
+                1,
+                [
+                    [-3.0e9, -3.0e9, 0.5, 1.0],
+                    [-3.0e9 + 50.0, -3.0e9, 0.5, 1.0],
+                    [-3.0e9, -3.0e9 + 50.0, 0.5, 1.0],
+                ],
+                [[0.0, 0.0, 1.0]; 3],
+                [[1.0, 0.0, 0.0]; 3],
+                0.0,
+                0.5,
+            ),
+            VisTri::from_screen(
+                2,
+                2,
+                [
+                    [f32::NAN, 0.0, 0.5, 1.0],
+                    [100.0, 0.0, 0.5, 1.0],
+                    [0.0, 100.0, 0.5, 1.0],
+                ],
+                [[0.0, 0.0, 1.0]; 3],
+                [[1.0, 0.0, 0.0]; 3],
+                0.0,
+                0.5,
+            ),
+            VisTri::from_screen(
+                2,
+                3,
+                [
+                    [10_000_000.0, 10_000_000.0, 0.5, 1.0],
+                    [10_000_100.0, 10_000_000.0, 0.5, 1.0],
+                    [10_000_000.0, 10_000_100.0, 0.5, 1.0],
+                ],
+                [[0.0, 0.0, 1.0]; 3],
+                [[1.0, 0.0, 0.0]; 3],
+                0.0,
+                0.5,
+            ),
+        ];
+        for t in &bad {
+            assert!(TriSetup::from_tri(t, w, h).is_none());
+        }
+        fb_avx.clear_vis_depth();
+        fb_avx.rasterize_visbuffer(&bad);
+        assert!(fb_avx.tile_gen.iter().all(|&g| g != fb_avx.frame_gen));
+
+        // 4. Near-plane clipped shared edge: bit-identical clipped vertex + watertight rasterization.
+        let v0 = [-0.6f32, -0.5, 0.8, 1.3];
+        let v1 = [0.35f32, -0.4, 0.7, 1.1];
+        let v2 = [0.35f32, 0.8, 0.5, -0.4];
+        let v3 = [-0.5f32, 0.25, 0.6, 0.9];
+        let c0 = clip_and_project_tri(
+            0,
+            0,
+            [v0, v1, v2],
+            [[0.0, 0.0, 1.0]; 3],
+            [[0.8, 0.2, 0.2]; 3],
+            0.0,
+            0.5,
+            256,
+            256,
+            0.5,
+        );
+        let c1 = clip_and_project_tri(
+            1,
+            10,
+            [v0, v2, v3],
+            [[0.0, 0.0, 1.0]; 3],
+            [[0.2, 0.8, 0.3]; 3],
+            0.0,
+            0.5,
+            256,
+            256,
+            0.5,
+        );
+        assert_eq!(c0.len(), 2);
+        assert_eq!(c1.len(), 2);
+        let shared_bits = |tris: &[VisTri]| -> Vec<[u32; 4]> {
+            tris.iter()
+                .flat_map(|t| t.pos.iter().map(|p| p.map(f32::to_bits)))
+                .collect()
+        };
+        let b0 = shared_bits(&c0);
+        let b1 = shared_bits(&c1);
+        let matches = b0.iter().filter(|v| b1.contains(v)).count();
+        assert!(matches >= 2, "expected bit-identical shared clipped edge vertices, got {matches}");
+
+        let mut f0 = VisFramebuffer::new_vis_only(256, 256);
+        let mut f1 = VisFramebuffer::new_vis_only(256, 256);
+        f0.rasterize_visbuffer(&c0);
+        f1.rasterize_visbuffer(&c1);
+        for y in 0..256 {
+            for x in 0..256 {
+                let idx = y * 256 + x;
+                let t = (y / 64) * f0.bins_x + (x / 64);
+                let a = if f0.tile_gen[t] == f0.frame_gen { f0.vis_id[idx] } else { 0 };
+                let b = if f1.tile_gen[t] == f1.frame_gen { f1.vis_id[idx] } else { 0 };
+                assert!(!(a != 0 && b != 0), "near-plane shared edge double-write at ({x},{y})");
+            }
+        }
+        // Assert no cracks along the interior of the shared clipped edge segment.
+        let mut f_all = VisFramebuffer::new_vis_only(256, 256);
+        let mut both = c0.clone();
+        both.extend(c1);
+        f_all.rasterize_visbuffer(&both);
+        let p_start = c0[0].pos[0];
+        let p_end = c0
+            .iter()
+            .flat_map(|t| t.pos)
+            .find(|p| p[0] != p_start[0] && b1.contains(&p.map(f32::to_bits)))
+            .unwrap();
+        assert!(
+            p_start[0] > 1.0 && p_start[0] < 255.0 && p_start[1] > 1.0 && p_start[1] < 255.0,
+            "p_start out of viewport: {p_start:?}"
+        );
+        assert!(
+            p_end[0] > 1.0 && p_end[0] < 255.0 && p_end[1] > 1.0 && p_end[1] < 255.0,
+            "p_end out of viewport: {p_end:?}"
+        );
+        for s in 1..64 {
+            let t = s as f32 / 64.0;
+            let px = (p_start[0] + (p_end[0] - p_start[0]) * t).floor() as usize;
+            let py = (p_start[1] + (p_end[1] - p_start[1]) * t).floor() as usize;
+            assert!(px < 256 && py < 256);
+            let idx = py * 256 + px;
+            let tile = (py / 64) * f_all.bins_x + (px / 64);
+            assert!(
+                f_all.tile_gen[tile] == f_all.frame_gen && f_all.vis_id[idx] != 0,
+                "crack along clipped shared edge near ({px},{py})"
+            );
+        }
     }
 }

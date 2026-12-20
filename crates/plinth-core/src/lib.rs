@@ -1,6 +1,7 @@
 //! Plinth Core: pure-Rust, zero-dependency, Y-up meter 3D geometry & glTF 2.0 kernel.
 
 pub mod glb;
+pub mod plinthbin;
 
 use std::f64::consts::PI;
 use std::fmt::Write as _;
@@ -164,12 +165,6 @@ pub fn fnv1a_64_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(FNV1A_64_PRIME);
     }
     hash
-}
-
-/// Computes the 64-bit FNV-1a hash of `bytes`.
-#[inline]
-pub fn fnv1a_64(bytes: &[u8]) -> u64 {
-    fnv1a_64_bytes(FNV1A_64_OFFSET, bytes)
 }
 
 /// Appends a JSON-quoted string to `out`, escaping quotes, backslashes, and control characters.
@@ -779,8 +774,11 @@ mod tests {
 
     #[test]
     fn shared_helpers_hash_json_and_vec3() {
-        assert_eq!(fnv1a_64(b""), FNV1A_64_OFFSET);
-        assert_eq!(fnv1a_64(b"plinth"), fnv1a_64_bytes(fnv1a_64(b"pli"), b"nth"));
+        assert_eq!(fnv1a_64_bytes(FNV1A_64_OFFSET, b""), FNV1A_64_OFFSET);
+        assert_eq!(
+            fnv1a_64_bytes(FNV1A_64_OFFSET, b"plinth"),
+            fnv1a_64_bytes(fnv1a_64_bytes(FNV1A_64_OFFSET, b"pli"), b"nth")
+        );
 
         let mut s = String::new();
         push_json_str(&mut s, "a\"b\\c\n\r\t\u{08}\u{0c}\u{01}");

@@ -8,7 +8,6 @@ members = [
     "crates/plinth-arch",
     "crates/plinth-cam",
     "crates/plinth-render",
-    "crates/plinth-mcp",
     "crates/plinth",
     "crates/plinth-cli",
 ]
