@@ -4,6 +4,7 @@
 //! Pure Rust (edition 2021), `std` only, zero external crates.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 /// Coarse bin dimension in pixels (64x64).
 pub const COARSE_TILE_SIZE: usize = 64;
@@ -231,10 +232,27 @@ impl VisFramebuffer {
         }
     }
 
+    /// Allocates only `vis_id` and `depth` (no `rgb` buffer) for direct RGBA8 resolve.
+    pub fn new_vis_only(width: usize, height: usize) -> Self {
+        let count = width.checked_mul(height).expect("framebuffer size overflow");
+        Self {
+            width,
+            height,
+            vis_id: vec![0u32; count],
+            depth: vec![0.0f32; count],
+            rgb: Vec::new(),
+        }
+    }
+
     pub fn clear(&mut self) {
         self.vis_id.fill(0);
         self.depth.fill(0.0);
         self.rgb.fill(0);
+    }
+
+    pub fn clear_vis_depth(&mut self) {
+        self.vis_id.fill(0);
+        self.depth.fill(0.0);
     }
 
     /// Rasterizes `scene_tris` into the visibility buffer using runtime AVX2 dispatch
@@ -444,60 +462,479 @@ impl VisFramebuffer {
         if w == 0 || h == 0 {
             return;
         }
+        resolve_visbuffer_bands(
+            w,
+            h,
+            &self.vis_id,
+            scene_tris,
+            mode,
+            sun_dir,
+            sky_top,
+            sky_horizon,
+            &mut self.rgb,
+            3,
+        );
+    }
 
-        let sun = normalize3(sun_dir);
-        let fh = h.max(1) as f32;
+    /// Single-pass deferred resolve writing directly to an RGBA8 output slice (`alpha = 255`),
+    /// eliminating the intermediate 24-bit RGB buffer and RGB->RGBA8 conversion pass.
+    pub fn resolve_visbuffer_rgba8(
+        &self,
+        scene_tris: &[VisTri],
+        mode: RenderMode,
+        sun_dir: [f32; 3],
+        sky_top: [f32; 3],
+        sky_horizon: [f32; 3],
+        out_rgba: &mut [u8],
+    ) {
+        let w = self.width;
+        let h = self.height;
+        if w == 0 || h == 0 {
+            return;
+        }
+        assert!(out_rgba.len() >= w * h * 4);
+        resolve_visbuffer_bands(
+            w,
+            h,
+            &self.vis_id,
+            scene_tris,
+            mode,
+            sun_dir,
+            sky_top,
+            sky_horizon,
+            out_rgba,
+            4,
+        );
+    }
+}
 
-        // Build direct lookup from packed vis_id (or index by tri_id) via a flat table when small.
-        // We support arbitrary draw_id/tri_id by matching scene_tris[tri_id] fast path first.
-        let find_tri = |draw_id: u32, tri_id: u32| -> Option<&VisTri> {
-            if let Some(t) = scene_tris.get(tri_id as usize) {
-                if t.draw_id == draw_id && t.tri_id == tri_id {
-                    return Some(t);
+struct TriResolveMeta<'a> {
+    tri: &'a VisTri,
+    inv_denom: f32,
+    dy12: f32,
+    dx21: f32,
+    dy20: f32,
+    dx02: f32,
+    x2: f32,
+    y2: f32,
+    w0: f32,
+    w1: f32,
+    w2: f32,
+    spec_pow: f32,
+    /// Precomputed constant shading when all 3 vertex normals and albedos match.
+    uniform: bool,
+    u_diff_term: [f32; 3],
+    u_amb_mul: [f32; 3],
+    u_amb_add_spec: [f32; 3],
+    u_flat_rgb: [u8; 3],
+}
+
+impl<'a> TriResolveMeta<'a> {
+    fn from_tri(tri: &'a VisTri, sun: [f32; 3], half_v: [f32; 3], mode: RenderMode) -> Self {
+        let (x0, y0) = (tri.pos[0][0], tri.pos[0][1]);
+        let (x1, y1) = (tri.pos[1][0], tri.pos[1][1]);
+        let (x2, y2) = (tri.pos[2][0], tri.pos[2][1]);
+        let dy12 = y1 - y2;
+        let dx21 = x2 - x1;
+        let dy20 = y2 - y0;
+        let dx02 = x0 - x2;
+        let denom = dy12 * dx02 + dx21 * (y0 - y2);
+        let inv_denom = if denom.abs() < 1e-12 || !denom.is_finite() {
+            0.0
+        } else {
+            1.0 / denom
+        };
+        let w0 = tri.pos[0][3].max(1e-6);
+        let w1 = tri.pos[1][3].max(1e-6);
+        let w2 = tri.pos[2][3].max(1e-6);
+        let r = tri.roughness.clamp(0.05, 1.0);
+        let spec_pow = (2.0 / (r * r) - 2.0).clamp(1.0, 256.0);
+
+        let same_n = tri.normals[0] == tri.normals[1] && tri.normals[1] == tri.normals[2];
+        let same_c = tri.albedo[0] == tri.albedo[1] && tri.albedo[1] == tri.albedo[2];
+        let uniform = same_n && same_c;
+
+        let (u_diff_term, u_amb_mul, u_amb_add_spec, u_flat_rgb) = if uniform {
+            let n = normalize3(tri.normals[0]);
+            let alb = tri.albedo[0];
+            let ndotl = dot3(n, sun).max(0.0);
+            match mode {
+                RenderMode::LitPbr => {
+                    let ndoth = dot3(n, half_v).max(0.0);
+                    let spec = ndoth.powf(spec_pow) * (0.04 + 0.96 * tri.metallic);
+                    let diff = (1.0 - tri.metallic) * ndotl;
+                    let amb_mul = [alb[0] * 0.22, alb[1] * 0.22, alb[2] * 0.22];
+                    let add_spec = [
+                        alb[0] * (0.05 + diff) + spec,
+                        alb[1] * (0.05 + diff) + spec,
+                        alb[2] * (0.05 + diff) + spec,
+                    ];
+                    ([alb[0] * diff, alb[1] * diff, alb[2] * diff], amb_mul, add_spec, [0, 0, 0])
                 }
+                RenderMode::ClayDirector => {
+                    let clay = [0.78f32, 0.74, 0.69];
+                    let wrap = ((dot3(n, sun) + 0.35) / 1.35).clamp(0.0, 1.0);
+                    let rim = (1.0 - n[2].abs()).powf(2.5) * 0.18;
+                    let shade = 0.20 + wrap * 0.72 + rim;
+                    let rgb = [
+                        to_srgb_u8(clay[0] * shade),
+                        to_srgb_u8(clay[1] * shade),
+                        to_srgb_u8(clay[2] * shade),
+                    ];
+                    ([0.0; 3], [0.0; 3], [0.0; 3], rgb)
+                }
+                RenderMode::FreestyleInk => {
+                    let toon = if ndotl > 0.65 {
+                        0.95
+                    } else if ndotl > 0.25 {
+                        0.72
+                    } else {
+                        0.48
+                    };
+                    let rgb = [
+                        to_srgb_u8(toon * 0.98),
+                        to_srgb_u8(toon * 0.96),
+                        to_srgb_u8(toon * 0.92),
+                    ];
+                    ([0.0; 3], [0.0; 3], [0.0; 3], rgb)
+                }
+                RenderMode::CadWireframe => ([0.0; 3], [0.0; 3], [0.0; 3], [0, 0, 0]),
             }
-            scene_tris
-                .iter()
-                .find(|t| t.draw_id == draw_id && t.tri_id == tri_id)
+        } else {
+            ([0.0; 3], [0.0; 3], [0.0; 3], [0, 0, 0])
         };
 
-        for y in 0..h {
+        Self {
+            tri,
+            inv_denom,
+            dy12,
+            dx21,
+            dy20,
+            dx02,
+            x2,
+            y2,
+            w0,
+            w1,
+            w2,
+            spec_pow,
+            uniform,
+            u_diff_term,
+            u_amb_mul,
+            u_amb_add_spec,
+            u_flat_rgb,
+        }
+    }
+
+    #[inline(always)]
+    fn barycentrics(&self, px: f32, py: f32) -> (f32, f32, f32) {
+        if self.inv_denom == 0.0 {
+            return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+        }
+        let dpx = px - self.x2;
+        let dpy = py - self.y2;
+        let b0 = (self.dy12 * dpx + self.dx21 * dpy) * self.inv_denom;
+        let b1 = (self.dy20 * dpx + self.dx02 * dpy) * self.inv_denom;
+        let b2 = 1.0 - b0 - b1;
+        let p0 = b0 * self.w0;
+        let p1 = b1 * self.w1;
+        let p2 = b2 * self.w2;
+        let sum = p0 + p1 + p2;
+        if sum.abs() < 1e-12 || !sum.is_finite() {
+            return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+        }
+        let inv_s = 1.0 / sum;
+        (
+            (p0 * inv_s).clamp(0.0, 1.0),
+            (p1 * inv_s).clamp(0.0, 1.0),
+            (p2 * inv_s).clamp(0.0, 1.0),
+        )
+    }
+}
+
+#[inline(always)]
+fn srgb_lut() -> &'static [u8; 4096] {
+    static LUT: OnceLock<[u8; 4096]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0u8; 4096];
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = to_srgb_u8(i as f32 / 4095.0);
+        }
+        t
+    })
+}
+
+#[inline(always)]
+fn to_srgb_u8_lut(linear: f32, lut: &[u8; 4096]) -> u8 {
+    if !linear.is_finite() || linear <= 0.0 {
+        return 0;
+    }
+    if linear >= 1.0 {
+        return 255;
+    }
+    lut[(linear * 4095.0 + 0.5) as usize]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_visbuffer_bands(
+    w: usize,
+    h: usize,
+    vis_id: &[u32],
+    scene_tris: &[VisTri],
+    mode: RenderMode,
+    sun_dir: [f32; 3],
+    sky_top: [f32; 3],
+    sky_horizon: [f32; 3],
+    out_buf: &mut [u8],
+    bpp: usize,
+) {
+    let sun = normalize3(sun_dir);
+    let view = [0.0f32, 0.0, 1.0];
+    let half_v = normalize3([sun[0] + view[0], sun[1] + view[1], sun[2] + view[2]]);
+    let fh = h.max(1) as f32;
+    let lut = srgb_lut();
+
+    let metas: Vec<TriResolveMeta<'_>> = scene_tris
+        .iter()
+        .map(|t| TriResolveMeta::from_tri(t, sun, half_v, mode))
+        .collect();
+
+    // Fast direct lookup when tri_id matches index in scene_tris (typical case).
+    let find_meta = |draw_id: u32, tri_id: u32| -> Option<&TriResolveMeta<'_>> {
+        if let Some(m) = metas.get(tri_id as usize) {
+            if m.tri.draw_id == draw_id && m.tri.tri_id == tri_id {
+                return Some(m);
+            }
+        }
+        metas
+            .iter()
+            .find(|m| m.tri.draw_id == draw_id && m.tri.tri_id == tri_id)
+    };
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(h.max(1));
+    let rows_per_band = (h + n_threads - 1) / n_threads;
+    let row_bytes = w * bpp;
+
+    let band_task = |y_start: usize, band_out: &mut [u8]| {
+        let band_rows = band_out.len() / row_bytes;
+        // Precompute per-scanline uniform triangle RGB cache to eliminate per-pixel shading math.
+        let mut tri_row_cache: Vec<(u32, [u8; 3])> = Vec::with_capacity(metas.len().min(64));
+
+        for ry in 0..band_rows {
+            let y = y_start + ry;
             let sky_t = (1.0 - (y as f32 + 0.5) / fh).clamp(0.0, 1.0);
             let sky_rgb = [
                 lerp(sky_horizon[0], sky_top[0], sky_t),
                 lerp(sky_horizon[1], sky_top[1], sky_t),
                 lerp(sky_horizon[2], sky_top[2], sky_t),
             ];
+            let sky_u8 = match mode {
+                RenderMode::CadWireframe => [
+                    to_srgb_u8_lut(0.95, lut),
+                    to_srgb_u8_lut(0.96, lut),
+                    to_srgb_u8_lut(0.98, lut),
+                ],
+                RenderMode::FreestyleInk => [
+                    to_srgb_u8_lut(0.96, lut),
+                    to_srgb_u8_lut(0.95, lut),
+                    to_srgb_u8_lut(0.92, lut),
+                ],
+                RenderMode::LitPbr | RenderMode::ClayDirector => [
+                    to_srgb_u8_lut(sky_rgb[0], lut),
+                    to_srgb_u8_lut(sky_rgb[1], lut),
+                    to_srgb_u8_lut(sky_rgb[2], lut),
+                ],
+            };
+
+            let row_vis = &vis_id[y * w..(y + 1) * w];
+            let row_down = if y + 1 < h {
+                Some(&vis_id[(y + 1) * w..(y + 2) * w])
+            } else {
+                None
+            };
+            let row_out = &mut band_out[ry * row_bytes..(ry + 1) * row_bytes];
+            tri_row_cache.clear();
+
+            let mut last_vis = 0u32;
+            let mut last_uniform_rgb = sky_u8;
+            let mut last_is_uniform = true;
+            let mut last_meta: Option<&TriResolveMeta<'_>> = None;
+
+            if mode != RenderMode::FreestyleInk {
+                let mut x = 0usize;
+                while x < w {
+                    let vis = row_vis[x];
+                    let run_start = x;
+                    x += 1;
+                    while x < w && row_vis[x] == vis {
+                        x += 1;
+                    }
+                    let run_end = x;
+
+                    if vis == 0 {
+                        let out_span = &mut row_out[run_start * bpp..run_end * bpp];
+                        if bpp == 4 {
+                            let packed = [sky_u8[0], sky_u8[1], sky_u8[2], 255];
+                            for px in out_span.chunks_exact_mut(4) {
+                                px.copy_from_slice(&packed);
+                            }
+                        } else {
+                            for px in out_span.chunks_exact_mut(3) {
+                                px.copy_from_slice(&sky_u8);
+                            }
+                        }
+                        continue;
+                    }
+
+                    if vis != last_vis {
+                        last_vis = vis;
+                        if let Some(&(_, cached)) = tri_row_cache.iter().find(|&&(k, _)| k == vis) {
+                            last_is_uniform = true;
+                            last_uniform_rgb = cached;
+                            last_meta = None;
+                        } else {
+                            last_meta = unpack_vis_id(vis).and_then(|(d, t)| find_meta(d, t));
+                            if let Some(m) = last_meta {
+                                if m.uniform && mode != RenderMode::CadWireframe {
+                                    let c = match mode {
+                                        RenderMode::LitPbr => [
+                                            to_srgb_u8_lut(
+                                                sky_rgb[0] * m.u_amb_mul[0] + m.u_amb_add_spec[0],
+                                                lut,
+                                            ),
+                                            to_srgb_u8_lut(
+                                                sky_rgb[1] * m.u_amb_mul[1] + m.u_amb_add_spec[1],
+                                                lut,
+                                            ),
+                                            to_srgb_u8_lut(
+                                                sky_rgb[2] * m.u_amb_mul[2] + m.u_amb_add_spec[2],
+                                                lut,
+                                            ),
+                                        ],
+                                        RenderMode::ClayDirector => m.u_flat_rgb,
+                                        _ => unreachable!(),
+                                    };
+                                    last_is_uniform = true;
+                                    last_uniform_rgb = c;
+                                    if tri_row_cache.len() < 64 {
+                                        tri_row_cache.push((vis, c));
+                                    }
+                                } else {
+                                    last_is_uniform = false;
+                                }
+                            } else {
+                                last_is_uniform = true;
+                                last_uniform_rgb = sky_u8;
+                            }
+                        }
+                    }
+
+                    if last_is_uniform {
+                        let out_span = &mut row_out[run_start * bpp..run_end * bpp];
+                        if bpp == 4 {
+                            let packed = [
+                                last_uniform_rgb[0],
+                                last_uniform_rgb[1],
+                                last_uniform_rgb[2],
+                                255,
+                            ];
+                            for px in out_span.chunks_exact_mut(4) {
+                                px.copy_from_slice(&packed);
+                            }
+                        } else {
+                            for px in out_span.chunks_exact_mut(3) {
+                                px.copy_from_slice(&last_uniform_rgb);
+                            }
+                        }
+                    } else if let Some(m) = last_meta {
+                        let _ = m.u_diff_term;
+                        for sx in run_start..run_end {
+                            let (l0, l1, l2) = m.barycentrics(sx as f32 + 0.5, y as f32 + 0.5);
+                            let n = normalize3(interp3(m.tri.normals, l0, l1, l2));
+                            let base_albedo = interp3(m.tri.albedo, l0, l1, l2);
+                            let color = match mode {
+                                RenderMode::LitPbr => {
+                                    let ndotl = dot3(n, sun).max(0.0);
+                                    let ndoth = dot3(n, half_v).max(0.0);
+                                    let spec =
+                                        ndoth.powf(m.spec_pow) * (0.04 + 0.96 * m.tri.metallic);
+                                    let ambient = [
+                                        sky_rgb[0] * 0.22 + 0.05,
+                                        sky_rgb[1] * 0.22 + 0.05,
+                                        sky_rgb[2] * 0.22 + 0.05,
+                                    ];
+                                    let diff = (1.0 - m.tri.metallic) * ndotl;
+                                    [
+                                        base_albedo[0] * (ambient[0] + diff) + spec,
+                                        base_albedo[1] * (ambient[1] + diff) + spec,
+                                        base_albedo[2] * (ambient[2] + diff) + spec,
+                                    ]
+                                }
+                                RenderMode::ClayDirector => {
+                                    let clay = [0.78f32, 0.74, 0.69];
+                                    let wrap = ((dot3(n, sun) + 0.35) / 1.35).clamp(0.0, 1.0);
+                                    let rim = (1.0 - n[2].abs()).powf(2.5) * 0.18;
+                                    let shade = 0.20 + wrap * 0.72 + rim;
+                                    [clay[0] * shade, clay[1] * shade, clay[2] * shade]
+                                }
+                                RenderMode::CadWireframe => {
+                                    let edge_dist = l0.min(l1).min(l2);
+                                    let wire_t =
+                                        (1.0 - (edge_dist / 0.045).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                                    let ndotl = dot3(n, sun).max(0.0);
+                                    let fill = 0.72 + 0.20 * ndotl;
+                                    let wire = [0.08f32, 0.11, 0.16];
+                                    [
+                                        lerp(fill, wire[0], wire_t),
+                                        lerp(fill * 1.01, wire[1], wire_t),
+                                        lerp(fill * 1.03, wire[2], wire_t),
+                                    ]
+                                }
+                                RenderMode::FreestyleInk => unreachable!(),
+                            };
+                            let o = sx * bpp;
+                            row_out[o] = to_srgb_u8_lut(color[0], lut);
+                            row_out[o + 1] = to_srgb_u8_lut(color[1], lut);
+                            row_out[o + 2] = to_srgb_u8_lut(color[2], lut);
+                            if bpp == 4 {
+                                row_out[o + 3] = 255;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
 
             for x in 0..w {
-                let idx = y * w + x;
-                let vis = self.vis_id[idx];
-                let out_idx = idx * 3;
-
-                let color = if vis == 0 {
-                    match mode {
-                        RenderMode::CadWireframe => [0.95, 0.96, 0.98],
-                        RenderMode::FreestyleInk => [0.96, 0.95, 0.92],
-                        RenderMode::LitPbr | RenderMode::ClayDirector => sky_rgb,
-                    }
-                } else if let Some((draw_id, tri_id)) = unpack_vis_id(vis) {
-                    if mode == RenderMode::FreestyleInk {
-                        let right = if x + 1 < w {
-                            self.vis_id[idx + 1]
-                        } else {
-                            vis
-                        };
-                        let down = if y + 1 < h {
-                            self.vis_id[idx + w]
-                        } else {
-                            vis
-                        };
-                        if vis != right || vis != down {
-                            [0.004, 0.004, 0.005]
-                        } else if let Some(tri) = find_tri(draw_id, tri_id) {
-                            let (l0, l1, l2) =
-                                perspective_barycentrics(tri, x as f32 + 0.5, y as f32 + 0.5);
-                            let n = normalize3(interp3(tri.normals, l0, l1, l2));
+                let vis = row_vis[x];
+                let rgb = if vis == 0 {
+                    sky_u8
+                } else if mode == RenderMode::FreestyleInk {
+                    let right = if x + 1 < w { row_vis[x + 1] } else { vis };
+                    let down = row_down.map_or(vis, |rd| rd[x]);
+                    if vis != right || vis != down {
+                        [13, 13, 15]
+                    } else {
+                        if vis != last_vis {
+                            last_vis = vis;
+                            last_meta = unpack_vis_id(vis).and_then(|(d, t)| find_meta(d, t));
+                            if let Some(m) = last_meta {
+                                last_is_uniform = m.uniform;
+                                if m.uniform {
+                                    last_uniform_rgb = m.u_flat_rgb;
+                                }
+                            } else {
+                                last_is_uniform = true;
+                                last_uniform_rgb = [238, 238, 238];
+                            }
+                        }
+                        if last_is_uniform {
+                            last_uniform_rgb
+                        } else if let Some(m) = last_meta {
+                            let (l0, l1, l2) = m.barycentrics(x as f32 + 0.5, y as f32 + 0.5);
+                            let n = normalize3(interp3(m.tri.normals, l0, l1, l2));
                             let ndotl = dot3(n, sun).max(0.0);
                             let toon = if ndotl > 0.65 {
                                 0.95
@@ -506,35 +943,78 @@ impl VisFramebuffer {
                             } else {
                                 0.48
                             };
-                            [toon * 0.98, toon * 0.96, toon * 0.92]
+                            [
+                                to_srgb_u8_lut(toon * 0.98, lut),
+                                to_srgb_u8_lut(toon * 0.96, lut),
+                                to_srgb_u8_lut(toon * 0.92, lut),
+                            ]
                         } else {
-                            [0.85, 0.85, 0.85]
+                            [238, 238, 238]
                         }
-                    } else if let Some(tri) = find_tri(draw_id, tri_id) {
-                        let (l0, l1, l2) =
-                            perspective_barycentrics(tri, x as f32 + 0.5, y as f32 + 0.5);
-                        let n = normalize3(interp3(tri.normals, l0, l1, l2));
-                        let base_albedo = interp3(tri.albedo, l0, l1, l2);
+                    }
+                } else {
+                    if vis != last_vis {
+                        last_vis = vis;
+                        if let Some(&(_, cached)) = tri_row_cache.iter().find(|&&(k, _)| k == vis) {
+                            last_is_uniform = true;
+                            last_uniform_rgb = cached;
+                            last_meta = None;
+                        } else {
+                            last_meta = unpack_vis_id(vis).and_then(|(d, t)| find_meta(d, t));
+                            if let Some(m) = last_meta {
+                                if m.uniform && mode != RenderMode::CadWireframe {
+                                    let c = match mode {
+                                        RenderMode::LitPbr => [
+                                            to_srgb_u8_lut(
+                                                sky_rgb[0] * m.u_amb_mul[0] + m.u_amb_add_spec[0],
+                                                lut,
+                                            ),
+                                            to_srgb_u8_lut(
+                                                sky_rgb[1] * m.u_amb_mul[1] + m.u_amb_add_spec[1],
+                                                lut,
+                                            ),
+                                            to_srgb_u8_lut(
+                                                sky_rgb[2] * m.u_amb_mul[2] + m.u_amb_add_spec[2],
+                                                lut,
+                                            ),
+                                        ],
+                                        RenderMode::ClayDirector => m.u_flat_rgb,
+                                        _ => unreachable!(),
+                                    };
+                                    last_is_uniform = true;
+                                    last_uniform_rgb = c;
+                                    if tri_row_cache.len() < 64 {
+                                        tri_row_cache.push((vis, c));
+                                    }
+                                } else {
+                                    last_is_uniform = false;
+                                }
+                            } else {
+                                last_is_uniform = true;
+                                last_uniform_rgb = sky_u8;
+                            }
+                        }
+                    }
 
-                        match mode {
+                    if last_is_uniform {
+                        last_uniform_rgb
+                    } else if let Some(m) = last_meta {
+                        let (l0, l1, l2) = m.barycentrics(x as f32 + 0.5, y as f32 + 0.5);
+                        let n = normalize3(interp3(m.tri.normals, l0, l1, l2));
+                        let base_albedo = interp3(m.tri.albedo, l0, l1, l2);
+                        let _ = m.u_diff_term;
+                        let color = match mode {
                             RenderMode::LitPbr => {
                                 let ndotl = dot3(n, sun).max(0.0);
-                                let view = [0.0f32, 0.0, 1.0];
-                                let half_v = normalize3([
-                                    sun[0] + view[0],
-                                    sun[1] + view[1],
-                                    sun[2] + view[2],
-                                ]);
                                 let ndoth = dot3(n, half_v).max(0.0);
-                                let r = tri.roughness.clamp(0.05, 1.0);
-                                let spec_pow = (2.0 / (r * r) - 2.0).clamp(1.0, 256.0);
-                                let spec = ndoth.powf(spec_pow) * (0.04 + 0.96 * tri.metallic);
+                                let spec =
+                                    ndoth.powf(m.spec_pow) * (0.04 + 0.96 * m.tri.metallic);
                                 let ambient = [
                                     sky_rgb[0] * 0.22 + 0.05,
                                     sky_rgb[1] * 0.22 + 0.05,
                                     sky_rgb[2] * 0.22 + 0.05,
                                 ];
-                                let diff = (1.0 - tri.metallic) * ndotl;
+                                let diff = (1.0 - m.tri.metallic) * ndotl;
                                 [
                                     base_albedo[0] * (ambient[0] + diff) + spec,
                                     base_albedo[1] * (ambient[1] + diff) + spec,
@@ -550,7 +1030,8 @@ impl VisFramebuffer {
                             }
                             RenderMode::CadWireframe => {
                                 let edge_dist = l0.min(l1).min(l2);
-                                let wire_t = (1.0 - (edge_dist / 0.045).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                                let wire_t =
+                                    (1.0 - (edge_dist / 0.045).clamp(0.0, 1.0)).clamp(0.0, 1.0);
                                 let ndotl = dot3(n, sun).max(0.0);
                                 let fill = 0.72 + 0.20 * ndotl;
                                 let wire = [0.08f32, 0.11, 0.16];
@@ -561,19 +1042,38 @@ impl VisFramebuffer {
                                 ]
                             }
                             RenderMode::FreestyleInk => unreachable!(),
-                        }
+                        };
+                        [
+                            to_srgb_u8_lut(color[0], lut),
+                            to_srgb_u8_lut(color[1], lut),
+                            to_srgb_u8_lut(color[2], lut),
+                        ]
                     } else {
-                        sky_rgb
+                        sky_u8
                     }
-                } else {
-                    sky_rgb
                 };
 
-                self.rgb[out_idx] = to_srgb_u8(color[0]);
-                self.rgb[out_idx + 1] = to_srgb_u8(color[1]);
-                self.rgb[out_idx + 2] = to_srgb_u8(color[2]);
+                let o = x * bpp;
+                row_out[o] = rgb[0];
+                row_out[o + 1] = rgb[1];
+                row_out[o + 2] = rgb[2];
+                if bpp == 4 {
+                    row_out[o + 3] = 255;
+                }
             }
         }
+    };
+
+    if n_threads <= 1 {
+        band_task(0, &mut out_buf[..h * row_bytes]);
+    } else {
+        let band_bytes = rows_per_band * row_bytes;
+        std::thread::scope(|scope| {
+            for (bi, band) in out_buf[..h * row_bytes].chunks_mut(band_bytes).enumerate() {
+                let y_start = bi * rows_per_band;
+                scope.spawn(move || band_task(y_start, band));
+            }
+        });
     }
 }
 
@@ -764,17 +1264,43 @@ unsafe fn rasterize_microtile_avx2(
 ) {
     use std::arch::x86_64::*;
 
-    let a0_v = _mm256_set1_epi64x(setup.a0);
-    let a1_v = _mm256_set1_epi64x(setup.a1);
-    let a2_v = _mm256_set1_epi64x(setup.a2);
-    let thr0 = _mm256_set1_epi64x(if setup.tl0 { -1 } else { 0 });
-    let thr1 = _mm256_set1_epi64x(if setup.tl1 { -1 } else { 0 });
-    let thr2 = _mm256_set1_epi64x(if setup.tl2 { -1 } else { 0 });
-    let step4_0 = _mm256_set1_epi64x(setup.a0 * 4);
-    let step4_1 = _mm256_set1_epi64x(setup.a1 * 4);
-    let step4_2 = _mm256_set1_epi64x(setup.a2 * 4);
+    let x_lo = mx0 as i64;
+    let x_hi = (mx1 - 1) as i64;
+    let y_lo = my0 as i64;
+    let y_hi = (my1 - 1) as i64;
 
-    let lane_offs = _mm256_setr_epi64x(0, 1, 2, 3);
+    let thr0_s = if setup.tl0 { -1i64 } else { 0i64 };
+    let thr1_s = if setup.tl1 { -1i64 } else { 0i64 };
+    let thr2_s = if setup.tl2 { -1i64 } else { 0i64 };
+
+    // Linear edge functions achieve their extrema at the 4 corners of the axis-aligned micro-tile.
+    let e0_00 = setup.edge0_at(x_lo, y_lo);
+    let e0_dx = setup.a0 * (x_hi - x_lo);
+    let e0_dy = setup.b0 * (y_hi - y_lo);
+    let e0_max = e0_00.max(e0_00 + e0_dx).max(e0_00 + e0_dy).max(e0_00 + e0_dx + e0_dy);
+    if e0_max <= thr0_s {
+        return;
+    }
+    let e0_min = e0_00.min(e0_00 + e0_dx).min(e0_00 + e0_dy).min(e0_00 + e0_dx + e0_dy);
+
+    let e1_00 = setup.edge1_at(x_lo, y_lo);
+    let e1_dx = setup.a1 * (x_hi - x_lo);
+    let e1_dy = setup.b1 * (y_hi - y_lo);
+    let e1_max = e1_00.max(e1_00 + e1_dx).max(e1_00 + e1_dy).max(e1_00 + e1_dx + e1_dy);
+    if e1_max <= thr1_s {
+        return;
+    }
+    let e1_min = e1_00.min(e1_00 + e1_dx).min(e1_00 + e1_dy).min(e1_00 + e1_dx + e1_dy);
+
+    let e2_00 = setup.edge2_at(x_lo, y_lo);
+    let e2_dx = setup.a2 * (x_hi - x_lo);
+    let e2_dy = setup.b2 * (y_hi - y_lo);
+    let e2_max = e2_00.max(e2_00 + e2_dx).max(e2_00 + e2_dy).max(e2_00 + e2_dx + e2_dy);
+    if e2_max <= thr2_s {
+        return;
+    }
+    let e2_min = e2_00.min(e2_00 + e2_dx).min(e2_00 + e2_dy).min(e2_00 + e2_dx + e2_dy);
+
     let dz_dx_v = _mm256_set1_ps(setup.dz_dx);
     let dz_dy_v = _mm256_set1_ps(setup.dz_dy);
     let z0_v = _mm256_set1_ps(setup.z0);
@@ -783,28 +1309,90 @@ unsafe fn rasterize_microtile_avx2(
     let zero_f = _mm256_set1_ps(0.0);
     let one_f = _mm256_set1_ps(1.0);
     let x_offs_f = _mm256_setr_ps(0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5);
-
-    let base_x = mx0 as i64;
     let base_xf = mx0 as f32;
+    let dx_v = _mm256_sub_ps(_mm256_add_ps(_mm256_set1_ps(base_xf), x_offs_f), p0x_v);
+    let zx_v = _mm256_add_ps(z0_v, _mm256_mul_ps(dz_dx_v, dx_v));
+
+    let valid_count = (mx1 - mx0).min(8);
+
+    // Trivial-accept fast path: every pixel in this micro-tile is strictly inside all 3 edges.
+    if e0_min > thr0_s && e1_min > thr1_s && e2_min > thr2_s {
+        let vis_v = _mm256_set1_epi32(setup.vis_id as i32);
+        if valid_count == 8 {
+            for y in my0..my1 {
+                let row_off = (y - tile_row_y0) * width + mx0;
+                let dy_v = _mm256_sub_ps(_mm256_set1_ps(y as f32 + 0.5), p0y_v);
+                let z_v = _mm256_add_ps(zx_v, _mm256_mul_ps(dz_dy_v, dy_v));
+                let z_clamped = _mm256_min_ps(_mm256_max_ps(z_v, zero_f), one_f);
+                let cur_d = _mm256_loadu_ps(depth_row.as_ptr().add(row_off));
+                let gt_mask = _mm256_cmp_ps(z_clamped, cur_d, _CMP_GT_OQ);
+                if _mm256_movemask_ps(gt_mask) != 0 {
+                    let new_d = _mm256_blendv_ps(cur_d, z_clamped, gt_mask);
+                    _mm256_storeu_ps(depth_row.as_mut_ptr().add(row_off), new_d);
+                    let cur_v = _mm256_loadu_si256(vis_row.as_ptr().add(row_off) as *const __m256i);
+                    let new_v = _mm256_blendv_epi8(cur_v, vis_v, _mm256_castps_si256(gt_mask));
+                    _mm256_storeu_si256(vis_row.as_mut_ptr().add(row_off) as *mut __m256i, new_v);
+                }
+            }
+        } else {
+            let full_mask = (1u32 << valid_count) - 1;
+            for y in my0..my1 {
+                let row_off = (y - tile_row_y0) * width + mx0;
+                let dy_v = _mm256_sub_ps(_mm256_set1_ps(y as f32 + 0.5), p0y_v);
+                let z_v = _mm256_add_ps(zx_v, _mm256_mul_ps(dz_dy_v, dy_v));
+                let z_clamped = _mm256_min_ps(_mm256_max_ps(z_v, zero_f), one_f);
+                let mut z_arr = [0.0f32; 8];
+                _mm256_storeu_ps(z_arr.as_mut_ptr(), z_clamped);
+                let mut cov_mask = full_mask;
+                while cov_mask != 0 {
+                    let bit = cov_mask.trailing_zeros() as usize;
+                    cov_mask &= cov_mask - 1;
+                    let z = z_arr[bit];
+                    let idx = row_off + bit;
+                    if z > depth_row[idx] {
+                        depth_row[idx] = z;
+                        vis_row[idx] = setup.vis_id;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Partial/edge micro-tile: step 64-bit integer edges incrementally across rows.
+    let a0_v = _mm256_set1_epi64x(setup.a0);
+    let a1_v = _mm256_set1_epi64x(setup.a1);
+    let a2_v = _mm256_set1_epi64x(setup.a2);
+    let thr0 = _mm256_set1_epi64x(thr0_s);
+    let thr1 = _mm256_set1_epi64x(thr1_s);
+    let thr2 = _mm256_set1_epi64x(thr2_s);
+    let step4_0 = _mm256_set1_epi64x(setup.a0 * 4);
+    let step4_1 = _mm256_set1_epi64x(setup.a1 * 4);
+    let step4_2 = _mm256_set1_epi64x(setup.a2 * 4);
+    let b0_v = _mm256_set1_epi64x(setup.b0);
+    let b1_v = _mm256_set1_epi64x(setup.b1);
+    let b2_v = _mm256_set1_epi64x(setup.b2);
+    let lane_offs = _mm256_setr_epi64x(0, 1, 2, 3);
+
+    let mut e0_start = _mm256_add_epi64(
+        _mm256_set1_epi64x(e0_00),
+        _mm256_mullo_epi64_avx2_compat(a0_v, lane_offs),
+    );
+    let mut e1_start = _mm256_add_epi64(
+        _mm256_set1_epi64x(e1_00),
+        _mm256_mullo_epi64_avx2_compat(a1_v, lane_offs),
+    );
+    let mut e2_start = _mm256_add_epi64(
+        _mm256_set1_epi64x(e2_00),
+        _mm256_mullo_epi64_avx2_compat(a2_v, lane_offs),
+    );
+    let valid_mask = if valid_count < 8 {
+        (1u32 << valid_count) - 1
+    } else {
+        0xFF
+    };
 
     for y in my0..my1 {
-        let py = y as i64;
-        let row_off = (y - tile_row_y0) * width;
-
-        // Evaluate 8 consecutive pixels starting at `mx0`: two 4-lane i64 AVX2 vectors.
-        let e0_start = _mm256_add_epi64(
-            _mm256_set1_epi64x(setup.edge0_at(base_x, py)),
-            _mm256_mullo_epi64_avx2_compat(a0_v, lane_offs),
-        );
-        let e1_start = _mm256_add_epi64(
-            _mm256_set1_epi64x(setup.edge1_at(base_x, py)),
-            _mm256_mullo_epi64_avx2_compat(a1_v, lane_offs),
-        );
-        let e2_start = _mm256_add_epi64(
-            _mm256_set1_epi64x(setup.edge2_at(base_x, py)),
-            _mm256_mullo_epi64_avx2_compat(a2_v, lane_offs),
-        );
-
         let m_lo = _mm256_and_si256(
             _mm256_and_si256(
                 _mm256_cmpgt_epi64(e0_start, thr0),
@@ -826,38 +1414,29 @@ unsafe fn rasterize_microtile_avx2(
         );
         let hi_bits = _mm256_movemask_pd(_mm256_castsi256_pd(m_hi)) as u32;
 
-        let mut cov_mask = (lo_bits | (hi_bits << 4)) & 0xFF;
-        let valid_count = (mx1 - mx0).min(8);
-        if valid_count < 8 {
-            cov_mask &= (1u32 << valid_count) - 1;
-        }
-        if cov_mask == 0 {
-            continue;
-        }
-
-        // Exact IEEE-754 mul+add order matching `eval_depth_scalar` (no FMA contraction mismatch).
-        let px_v = _mm256_add_ps(_mm256_set1_ps(base_xf), x_offs_f);
-        let py_v = _mm256_set1_ps(y as f32 + 0.5);
-        let dx_v = _mm256_sub_ps(px_v, p0x_v);
-        let dy_v = _mm256_sub_ps(py_v, p0y_v);
-        let zx_v = _mm256_add_ps(z0_v, _mm256_mul_ps(dz_dx_v, dx_v));
-        let z_v = _mm256_add_ps(zx_v, _mm256_mul_ps(dz_dy_v, dy_v));
-        let z_clamped = _mm256_min_ps(_mm256_max_ps(z_v, zero_f), one_f);
-
-        let mut z_arr = [0.0f32; 8];
-        _mm256_storeu_ps(z_arr.as_mut_ptr(), z_clamped);
-
-        while cov_mask != 0 {
-            let bit = cov_mask.trailing_zeros() as usize;
-            cov_mask &= cov_mask - 1;
-            let z = z_arr[bit];
-            let z = if z.is_finite() { z } else { 0.0 };
-            let idx = row_off + mx0 + bit;
-            if z > depth_row[idx] {
-                depth_row[idx] = z;
-                vis_row[idx] = setup.vis_id;
+        let mut cov_mask = (lo_bits | (hi_bits << 4)) & valid_mask;
+        if cov_mask != 0 {
+            let row_off = (y - tile_row_y0) * width + mx0;
+            let dy_v = _mm256_sub_ps(_mm256_set1_ps(y as f32 + 0.5), p0y_v);
+            let z_v = _mm256_add_ps(zx_v, _mm256_mul_ps(dz_dy_v, dy_v));
+            let z_clamped = _mm256_min_ps(_mm256_max_ps(z_v, zero_f), one_f);
+            let mut z_arr = [0.0f32; 8];
+            _mm256_storeu_ps(z_arr.as_mut_ptr(), z_clamped);
+            while cov_mask != 0 {
+                let bit = cov_mask.trailing_zeros() as usize;
+                cov_mask &= cov_mask - 1;
+                let z = z_arr[bit];
+                let idx = row_off + bit;
+                if z > depth_row[idx] {
+                    depth_row[idx] = z;
+                    vis_row[idx] = setup.vis_id;
+                }
             }
         }
+
+        e0_start = _mm256_add_epi64(e0_start, b0_v);
+        e1_start = _mm256_add_epi64(e1_start, b1_v);
+        e2_start = _mm256_add_epi64(e2_start, b2_v);
     }
 }
 
@@ -1086,38 +1665,6 @@ fn interp3(v: [[f32; 3]; 3], l0: f32, l1: f32, l2: f32) -> [f32; 3] {
         v[0][1] * l0 + v[1][1] * l1 + v[2][1] * l2,
         v[0][2] * l0 + v[1][2] * l1 + v[2][2] * l2,
     ]
-}
-
-#[inline]
-fn perspective_barycentrics(tri: &VisTri, px: f32, py: f32) -> (f32, f32, f32) {
-    let (x0, y0) = (tri.pos[0][0], tri.pos[0][1]);
-    let (x1, y1) = (tri.pos[1][0], tri.pos[1][1]);
-    let (x2, y2) = (tri.pos[2][0], tri.pos[2][1]);
-    let denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
-    if denom.abs() < 1e-12 || !denom.is_finite() {
-        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
-    }
-    let inv_d = 1.0 / denom;
-    let b0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) * inv_d;
-    let b1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) * inv_d;
-    let b2 = 1.0 - b0 - b1;
-
-    let w0 = tri.pos[0][3].max(1e-6);
-    let w1 = tri.pos[1][3].max(1e-6);
-    let w2 = tri.pos[2][3].max(1e-6);
-    let p0 = b0 * w0;
-    let p1 = b1 * w1;
-    let p2 = b2 * w2;
-    let sum = p0 + p1 + p2;
-    if sum.abs() < 1e-12 || !sum.is_finite() {
-        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
-    }
-    let inv_s = 1.0 / sum;
-    (
-        (p0 * inv_s).clamp(0.0, 1.0),
-        (p1 * inv_s).clamp(0.0, 1.0),
-        (p2 * inv_s).clamp(0.0, 1.0),
-    )
 }
 
 #[inline]
