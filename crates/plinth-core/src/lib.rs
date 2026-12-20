@@ -2,6 +2,7 @@
 
 pub mod glb;
 pub mod plinthbin;
+pub mod scene_spec;
 
 use std::f64::consts::PI;
 use std::fmt::Write as _;
@@ -385,6 +386,8 @@ pub struct Material {
     pub base_color: [f32; 4],
     pub roughness: f32,
     pub metallic: f32,
+    pub emissive: [f32; 3],
+    pub opacity: f32,
     pub double_sided: bool,
 }
 
@@ -395,6 +398,8 @@ impl Material {
             base_color: Color::from_hex(hex).rgba,
             roughness: roughness.clamp(0.04, 1.0),
             metallic: 0.0,
+            emissive: [0.0; 3],
+            opacity: 1.0,
             double_sided: false,
         }
     }
@@ -405,6 +410,8 @@ impl Material {
             base_color: Color::from_hex(hex).rgba,
             roughness: 0.55,
             metallic: 0.0,
+            emissive: [0.0; 3],
+            opacity: 1.0,
             double_sided: true,
         }
     }
@@ -415,6 +422,8 @@ impl Material {
             base_color: Color::from_hex(hex).rgba,
             roughness: roughness.clamp(0.04, 1.0),
             metallic: 0.85,
+            emissive: [0.0; 3],
+            opacity: 1.0,
             double_sided: false,
         }
     }
@@ -603,6 +612,16 @@ impl Scene {
         self.parts.iter().map(|p| p.mesh.triangle_count()).sum()
     }
 
+    pub fn world_bbox(&self) -> Aabb {
+        let mut bb = Aabb::empty();
+        for part in &self.parts {
+            for &p in &part.mesh.positions {
+                bb.expand(p);
+            }
+        }
+        bb
+    }
+
     pub fn export_glb(&self, path: &std::path::Path) -> std::io::Result<()> {
         glb::write_scene_glb(self, path)
     }
@@ -779,6 +798,145 @@ pub mod primitives {
         }
         m
     }
+
+    /// Y-up capsule centered at origin: cylindrical body of `height` plus two hemispherical caps of `radius`.
+    pub fn capsule(radius: f64, height: f64, rings: usize, sectors: usize, mat_id: u32) -> Mesh {
+        assert!(radius > 0.0 && height >= 0.0 && rings >= 2 && sectors >= 3);
+        let half_h = height * 0.5;
+        let hemi = (rings / 2).max(1);
+        let mut m = Mesh::new();
+
+        // Rings from top pole (+half_h + radius) down to bottom pole (-half_h - radius).
+        // Middle splits into top-equator (+half_h) and bottom-equator (-half_h).
+        let mut ring_info: Vec<(f64, f64)> = Vec::with_capacity(hemi * 2 + 2);
+        for i in 0..=hemi {
+            let phi = (PI * 0.5) * (i as f64) / (hemi as f64); // 0 -> PI/2
+            ring_info.push((phi, half_h));
+        }
+        for i in 0..=hemi {
+            let phi = (PI * 0.5) + (PI * 0.5) * (i as f64) / (hemi as f64); // PI/2 -> PI
+            ring_info.push((phi, -half_h));
+        }
+
+        let n_rings = ring_info.len();
+        for &(phi, y_off) in &ring_info {
+            let ny = phi.cos();
+            let rr = phi.sin();
+            let y = y_off + radius * ny;
+            for s in 0..=sectors {
+                let theta = 2.0 * PI * (s as f64) / (sectors as f64);
+                let nx = rr * theta.cos();
+                let nz = rr * theta.sin();
+                let pos = Vec3::new(radius * nx, y, radius * nz);
+                let nrm = Vec3::new(nx, ny, nz).normalize();
+                m.push_vertex(pos, nrm, Color::WHITE.rgba);
+            }
+        }
+
+        let stride = (sectors + 1) as u32;
+        for r in 0..(n_rings - 1) as u32 {
+            for s in 0..sectors as u32 {
+                let i0 = r * stride + s;
+                let i1 = i0 + 1;
+                let i2 = (r + 1) * stride + s;
+                let i3 = i2 + 1;
+                if r > 0 {
+                    m.push_triangle(i0, i2, i1, mat_id);
+                }
+                if r + 1 < (n_rings - 1) as u32 {
+                    m.push_triangle(i1, i2, i3, mat_id);
+                }
+            }
+        }
+        m
+    }
+
+    /// Y-up torus centered at origin lying in the XZ plane.
+    pub fn torus(major_r: f64, minor_r: f64, major_segs: usize, minor_segs: usize, mat_id: u32) -> Mesh {
+        assert!(major_r > 0.0 && minor_r > 0.0 && major_segs >= 3 && minor_segs >= 3);
+        let mut m = Mesh::new();
+        for i in 0..=major_segs {
+            let u = 2.0 * PI * (i as f64) / (major_segs as f64);
+            let (su, cu) = u.sin_cos();
+            let center = Vec3::new(major_r * cu, 0.0, major_r * su);
+            for j in 0..=minor_segs {
+                let v = 2.0 * PI * (j as f64) / (minor_segs as f64);
+                let (sv, cv) = v.sin_cos();
+                let nrm = Vec3::new(cv * cu, sv, cv * su).normalize();
+                let pos = center.add(nrm.scale(minor_r));
+                m.push_vertex(pos, nrm, Color::WHITE.rgba);
+            }
+        }
+        let stride = (minor_segs + 1) as u32;
+        for i in 0..major_segs as u32 {
+            for j in 0..minor_segs as u32 {
+                let a = i * stride + j;
+                let b = (i + 1) * stride + j;
+                let c = (i + 1) * stride + (j + 1);
+                let d = i * stride + (j + 1);
+                m.push_triangle(a, b, c, mat_id);
+                m.push_triangle(a, c, d, mat_id);
+            }
+        }
+        m
+    }
+
+    /// Y-up thick annulus (ring / washer) centered at origin: Y in [-height/2, height/2].
+    pub fn annulus(r_inner: f64, r_outer: f64, height: f64, segs: usize, mat_id: u32) -> Mesh {
+        assert!(r_inner >= 0.0 && r_outer > r_inner && height > 0.0 && segs >= 3);
+        let half_h = height * 0.5;
+        let mut m = Mesh::new();
+        for i in 0..segs {
+            let a0 = 2.0 * PI * (i as f64) / (segs as f64);
+            let a1 = 2.0 * PI * ((i + 1) as f64) / (segs as f64);
+            let (s0, c0) = a0.sin_cos();
+            let (s1, c1) = a1.sin_cos();
+
+            // Outer wall
+            let n0 = Vec3::new(c0, 0.0, s0);
+            let n1 = Vec3::new(c1, 0.0, s1);
+            let b = m.vertex_count() as u32;
+            m.push_vertex(Vec3::new(r_outer * c0, -half_h, r_outer * s0), n0, Color::WHITE.rgba);
+            m.push_vertex(Vec3::new(r_outer * c1, -half_h, r_outer * s1), n1, Color::WHITE.rgba);
+            m.push_vertex(Vec3::new(r_outer * c1, half_h, r_outer * s1), n1, Color::WHITE.rgba);
+            m.push_vertex(Vec3::new(r_outer * c0, half_h, r_outer * s0), n0, Color::WHITE.rgba);
+            m.push_triangle(b, b + 2, b + 1, mat_id);
+            m.push_triangle(b, b + 3, b + 2, mat_id);
+
+            // Inner wall (normals point inward toward Y axis)
+            if r_inner > 1e-12 {
+                let in0 = Vec3::new(-c0, 0.0, -s0);
+                let in1 = Vec3::new(-c1, 0.0, -s1);
+                let b = m.vertex_count() as u32;
+                m.push_vertex(Vec3::new(r_inner * c0, -half_h, r_inner * s0), in0, Color::WHITE.rgba);
+                m.push_vertex(Vec3::new(r_inner * c1, -half_h, r_inner * s1), in1, Color::WHITE.rgba);
+                m.push_vertex(Vec3::new(r_inner * c1, half_h, r_inner * s1), in1, Color::WHITE.rgba);
+                m.push_vertex(Vec3::new(r_inner * c0, half_h, r_inner * s0), in0, Color::WHITE.rgba);
+                m.push_triangle(b, b + 1, b + 2, mat_id);
+                m.push_triangle(b, b + 2, b + 3, mat_id);
+            }
+
+            // Top cap (+Y)
+            let b = m.vertex_count() as u32;
+            m.push_vertex(Vec3::new(r_inner * c0, half_h, r_inner * s0), Vec3::Y, Color::WHITE.rgba);
+            m.push_vertex(Vec3::new(r_outer * c0, half_h, r_outer * s0), Vec3::Y, Color::WHITE.rgba);
+            m.push_vertex(Vec3::new(r_outer * c1, half_h, r_outer * s1), Vec3::Y, Color::WHITE.rgba);
+            m.push_vertex(Vec3::new(r_inner * c1, half_h, r_inner * s1), Vec3::Y, Color::WHITE.rgba);
+            m.push_triangle(b, b + 2, b + 1, mat_id);
+            m.push_triangle(b, b + 3, b + 2, mat_id);
+
+            // Bottom cap (-Y)
+            let ny = Vec3::new(0.0, -1.0, 0.0);
+            let b = m.vertex_count() as u32;
+            m.push_vertex(Vec3::new(r_inner * c0, -half_h, r_inner * s0), ny, Color::WHITE.rgba);
+            m.push_vertex(Vec3::new(r_outer * c0, -half_h, r_outer * s0), ny, Color::WHITE.rgba);
+            m.push_vertex(Vec3::new(r_outer * c1, -half_h, r_outer * s1), ny, Color::WHITE.rgba);
+            m.push_vertex(Vec3::new(r_inner * c1, -half_h, r_inner * s1), ny, Color::WHITE.rgba);
+            m.push_triangle(b, b + 1, b + 2, mat_id);
+            m.push_triangle(b, b + 2, b + 3, mat_id);
+        }
+        m
+    }
 }
 
 #[cfg(test)]
@@ -851,5 +1009,37 @@ mod tests {
         let n = normalize3([3.0, 4.0, 0.0]);
         assert!((n[0] - 0.6).abs() < 1e-6 && (n[1] - 0.8).abs() < 1e-6);
         assert_eq!(normalize3([0.0, 0.0, 0.0]), [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn capsule_torus_annulus_bounds_and_normals() {
+        let cap = primitives::capsule(0.5, 1.0, 12, 16, 0);
+        let cbb = cap.aabb();
+        assert!(cbb.is_valid());
+        assert!((cbb.max.y - 1.0).abs() < 1e-6);
+        assert!((cbb.min.y + 1.0).abs() < 1e-6);
+        assert!((cbb.max.x - 0.5).abs() < 1e-6);
+        assert!(cap.normals.iter().all(|n| (n.len() - 1.0).abs() < 1e-5));
+
+        let tor = primitives::torus(2.0, 0.5, 16, 12, 0);
+        let tbb = tor.aabb();
+        assert!(tbb.is_valid());
+        assert!((tbb.max.x - 2.5).abs() < 1e-6);
+        assert!((tbb.max.y - 0.5).abs() < 1e-6);
+        assert!((tbb.min.y + 0.5).abs() < 1e-6);
+        assert!(tor.normals.iter().all(|n| (n.len() - 1.0).abs() < 1e-5));
+
+        let ann = primitives::annulus(1.0, 2.0, 0.4, 24, 0);
+        let abb = ann.aabb();
+        assert!(abb.is_valid());
+        assert!((abb.max.y - 0.2).abs() < 1e-6);
+        assert!((abb.min.y + 0.2).abs() < 1e-6);
+        assert!((abb.max.x - 2.0).abs() < 1e-6);
+
+        let mut scene = Scene::new();
+        scene.add_part("cap", PartRole::Prop, cap, Material::matte("m", 0xFFFFFF, 0.5));
+        let sbb = scene.world_bbox();
+        assert!(sbb.is_valid());
+        assert!((sbb.max.y - 1.0).abs() < 1e-6);
     }
 }

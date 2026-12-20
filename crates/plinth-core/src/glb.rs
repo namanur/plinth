@@ -218,7 +218,7 @@ pub fn write_scene_glb(scene: &Scene, path: &Path) -> io::Result<()> {
 // Zero-dependency, zero-unsafe binary glTF 2.0 (.glb) reader
 // ---------------------------------------------------------------------------
 
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool(bool),
     Num(f64),
@@ -228,43 +228,63 @@ enum JsonVal {
 }
 
 impl JsonVal {
-    fn get(&self, key: &str) -> Option<&JsonVal> {
+    pub(crate) fn get(&self, key: &str) -> Option<&JsonVal> {
         match self {
             JsonVal::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
-    fn as_arr(&self) -> Option<&[JsonVal]> {
+    pub(crate) fn as_obj(&self) -> Option<&[(String, JsonVal)]> {
+        match self {
+            JsonVal::Obj(entries) => Some(entries),
+            _ => None,
+        }
+    }
+    pub(crate) fn as_arr(&self) -> Option<&[JsonVal]> {
         match self {
             JsonVal::Arr(v) => Some(v),
             _ => None,
         }
     }
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             JsonVal::Str(s) => Some(s),
             _ => None,
         }
     }
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             JsonVal::Bool(b) => Some(*b),
             _ => None,
         }
     }
-    fn as_f64(&self) -> Option<f64> {
+    pub(crate) fn as_f64(&self) -> Option<f64> {
         match self {
             JsonVal::Num(n) if n.is_finite() => Some(*n),
             _ => None,
         }
     }
-    fn as_usize(&self) -> Option<usize> {
+    pub(crate) fn as_usize(&self) -> Option<usize> {
         let n = self.as_f64()?;
         if n < 0.0 || n.fract() != 0.0 || n > (usize::MAX as f64) {
             return None;
         }
         Some(n as usize)
     }
+}
+
+pub(crate) fn parse_json(src: &[u8]) -> Result<JsonVal, String> {
+    let mut parser = JsonParser {
+        src,
+        pos: 0,
+        remaining_elements: MAX_JSON_ELEMENTS,
+    };
+    let val = parser.parse_val(0)?;
+    parser.skip_ws();
+    if parser.pos != src.len() {
+        return Err(format!("JSON trailing bytes at {}", parser.pos));
+    }
+    Ok(val)
 }
 
 struct JsonParser<'a> {
@@ -731,6 +751,8 @@ fn parse_material(root: &JsonVal, mat_idx: Option<usize>, fallback_name: &str) -
         base_color,
         roughness: roughness.clamp(0.04, 1.0),
         metallic: metallic.clamp(0.0, 1.0),
+        emissive: [0.0; 3],
+        opacity: 1.0,
         double_sided,
     }
 }

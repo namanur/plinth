@@ -247,6 +247,8 @@ pub fn read_scene_plinthbin(bytes: &[u8]) -> Result<Scene, String> {
             base_color,
             roughness,
             metallic,
+            emissive: [0.0; 3],
+            opacity: 1.0,
             double_sided,
         };
         parts.push(ScenePart {

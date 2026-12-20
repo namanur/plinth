@@ -667,6 +667,8 @@ pub fn build_building(spec: &BuildingSpec, scene: &mut Scene) -> Vec<Anchor> {
                 base_color: [base[0], base[1], base[2], 0.58],
                 roughness: 0.08,
                 metallic: 0.15,
+                emissive: [0.0; 3],
+                opacity: 1.0,
                 double_sided: true,
             };
             scene.add_part(
