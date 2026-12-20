@@ -341,18 +341,14 @@ fn chain_segments(segments: &[RawSegment], positions: &[Vec3], max_turn_deg: f64
                 if cos_a < min_cos - 1e-12 {
                     continue;
                 }
-                let angle = cos_a.acos().to_degrees();
-                if angle > max_turn_deg + 1e-9 {
-                    continue;
-                }
                 let better = match best_tail {
                     None => true,
-                    Some((bi, _, ba, _)) => {
-                        angle < ba - 1e-12 || ((angle - ba).abs() <= 1e-12 && si < bi)
+                    Some((bi, bc, _, _)) => {
+                        cos_a > bc + 1e-12 || ((cos_a - bc).abs() <= 1e-12 && si < bi)
                     }
                 };
                 if better {
-                    best_tail = Some((si, cos_a, angle, other));
+                    best_tail = Some((si, cos_a, 0.0, other));
                 }
             }
 
@@ -383,18 +379,14 @@ fn chain_segments(segments: &[RawSegment], positions: &[Vec3], max_turn_deg: f64
                 if cos_a < min_cos - 1e-12 {
                     continue;
                 }
-                let angle = cos_a.acos().to_degrees();
-                if angle > max_turn_deg + 1e-9 {
-                    continue;
-                }
                 let better = match best_head {
                     None => true,
-                    Some((bi, _, ba, _)) => {
-                        angle < ba - 1e-12 || ((angle - ba).abs() <= 1e-12 && si < bi)
+                    Some((bi, bc, _, _)) => {
+                        cos_a > bc + 1e-12 || ((cos_a - bc).abs() <= 1e-12 && si < bi)
                     }
                 };
                 if better {
-                    best_head = Some((si, cos_a, angle, other));
+                    best_head = Some((si, cos_a, 0.0, other));
                 }
             }
 
@@ -435,20 +427,17 @@ fn compute_arc_t(points: &[Vec3]) -> Vec<f32> {
     }
     let mut t = vec![0.0f32; n];
     let mut cum = 0.0f64;
-    let mut acc = vec![0.0f64; n];
     for i in 1..n {
         cum += points[i].sub(points[i - 1]).len();
-        acc[i] = cum;
+        t[i] = cum as f32;
     }
     if cum > 1e-12 {
-        let inv = 1.0 / cum;
-        for i in 1..(n - 1) {
-            t[i] = (acc[i] * inv).clamp(0.0, 1.0) as f32;
+        let inv = (1.0 / cum) as f32;
+        for v in t.iter_mut().take(n - 1).skip(1) {
+            *v = (*v * inv).clamp(0.0, 1.0);
         }
-        t[n - 1] = 1.0;
-    } else {
-        t[n - 1] = 1.0;
     }
+    t[n - 1] = 1.0;
     t
 }
 
@@ -602,7 +591,12 @@ pub fn extract_scene_strokes(scene: &Scene, cfg: &StrokeConfig) -> Vec<StrokePol
 }
 
 pub fn strokes_to_json(polylines: &[StrokePolyline]) -> String {
-    let mut out = String::with_capacity(polylines.len().saturating_mul(160) + 32);
+    let est_bytes: usize = polylines
+        .iter()
+        .map(|pl| pl.part.len() + pl.points.len() * 44 + 48)
+        .sum::<usize>()
+        + 32;
+    let mut out = String::with_capacity(est_bytes);
     out.push_str("{\"version\":1,\"polylines\":[");
     for (pi, pl) in polylines.iter().enumerate() {
         if pi > 0 {

@@ -127,6 +127,7 @@ impl VisTri {
 
 /// Clips a clip-space triangle against the near plane (`w >= near_w`) using Sutherland-Hodgman.
 /// Returns 0, 1, or 2 screen-space `VisTri` instances with valid finite Reversed-Z depths.
+#[allow(clippy::too_many_arguments)]
 pub fn clip_and_project_tri(
     draw_id: u32,
     base_tri_id: u32,
@@ -139,6 +140,29 @@ pub fn clip_and_project_tri(
     height: usize,
     near_w: f32,
 ) -> Vec<VisTri> {
+    let mut out = Vec::with_capacity(2);
+    clip_and_project_tri_into(
+        draw_id, base_tri_id, clip_pos, normals, albedo, metallic, roughness, width, height, near_w,
+        &mut out,
+    );
+    out
+}
+
+/// Zero-allocation variant of `clip_and_project_tri` that appends clipped/projected `VisTri`s into `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn clip_and_project_tri_into(
+    draw_id: u32,
+    base_tri_id: u32,
+    clip_pos: [[f32; 4]; 3],
+    normals: [[f32; 3]; 3],
+    albedo: [[f32; 3]; 3],
+    metallic: f32,
+    roughness: f32,
+    width: usize,
+    height: usize,
+    near_w: f32,
+    out: &mut Vec<VisTri>,
+) {
     #[derive(Copy, Clone)]
     struct ClipVert {
         p: [f32; 4],
@@ -218,7 +242,7 @@ pub fn clip_and_project_tri(
     }
 
     if out_len < 3 {
-        return Vec::new();
+        return;
     }
 
     let fw = width as f32;
@@ -233,12 +257,11 @@ pub fn clip_and_project_tri(
         [sx, sy, ndc_z, inv_w]
     };
 
-    let mut tris = Vec::with_capacity(out_len - 2);
     for i in 1..(out_len - 1) {
         let v0 = poly[0];
         let v1 = poly[i];
         let v2 = poly[i + 1];
-        tris.push(VisTri {
+        out.push(VisTri {
             draw_id,
             tri_id: base_tri_id + (i as u32 - 1),
             pos: [project(v0), project(v1), project(v2)],
@@ -248,7 +271,6 @@ pub fn clip_and_project_tri(
             roughness,
         });
     }
-    tris
 }
 
 /// R32Uint Visibility Framebuffer using Reversed-Z (`0.0` clear, `GREATER` test).
@@ -1267,23 +1289,28 @@ fn resolve_visbuffer_bands(
                                 fill_rgb3_span(out_span, last_uniform_rgb);
                             }
                         } else if let Some(m) = last_meta {
+                            let ambient = [
+                                sky_rgb[0] * 0.22 + 0.05,
+                                sky_rgb[1] * 0.22 + 0.05,
+                                sky_rgb[2] * 0.22 + 0.05,
+                            ];
+                            let spec_scale = 0.04 + 0.96 * m.tri.metallic;
+                            let diff_scale = 1.0 - m.tri.metallic;
+                            let py = y as f32 + 0.5;
                             for sx in run_start..run_end {
-                                let (l0, l1, l2) =
-                                    m.barycentrics(sx as f32 + 0.5, y as f32 + 0.5);
+                                let (l0, l1, l2) = m.barycentrics(sx as f32 + 0.5, py);
                                 let n = normalize3(interp3(m.tri.normals, l0, l1, l2));
                                 let base_albedo = interp3(m.tri.albedo, l0, l1, l2);
                                 let color = match mode {
                                     RenderMode::LitPbr => {
                                         let ndotl = dot3(n, sun).max(0.0);
                                         let ndoth = dot3(n, half_v).max(0.0);
-                                        let spec = ndoth.powf(m.spec_pow)
-                                            * (0.04 + 0.96 * m.tri.metallic);
-                                        let ambient = [
-                                            sky_rgb[0] * 0.22 + 0.05,
-                                            sky_rgb[1] * 0.22 + 0.05,
-                                            sky_rgb[2] * 0.22 + 0.05,
-                                        ];
-                                        let diff = (1.0 - m.tri.metallic) * ndotl;
+                                        let spec = if ndoth > 0.0 {
+                                            ndoth.powf(m.spec_pow) * spec_scale
+                                        } else {
+                                            0.0
+                                        };
+                                        let diff = diff_scale * ndotl;
                                         [
                                             base_albedo[0] * (ambient[0] + diff) + spec,
                                             base_albedo[1] * (ambient[1] + diff) + spec,

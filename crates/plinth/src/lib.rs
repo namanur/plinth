@@ -12,7 +12,7 @@ pub use plinth_core;
 pub use plinth_lint;
 pub use plinth_render;
 pub use plinth_render::visbuf_avx2::{
-    clip_and_project_tri, count_occluded_tiles, is_tile_occluded, OpaqueTileMask, RenderMode,
+    clip_and_project_tri, clip_and_project_tri_into, count_occluded_tiles, is_tile_occluded, OpaqueTileMask, RenderMode,
     VisFramebuffer, VisTri,
 };
 pub use plinth_strokes;

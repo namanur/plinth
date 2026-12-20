@@ -117,22 +117,30 @@ pub fn write_scene_plinthbin(scene: &Scene) -> Vec<u8> {
         out.extend_from_slice(&p.material.roughness.to_le_bytes());
         out.extend_from_slice(&(vc as u32).to_le_bytes());
         out.extend_from_slice(&(tc as u32).to_le_bytes());
+        let mut vbuf = [0u8; 40];
         for i in 0..vc {
-            for &v in &p.mesh.positions[i].to_f32_array() {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            for &v in &p.mesh.normals[i].to_f32_array() {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            for &v in &p.mesh.colors[i] {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            let pos = p.mesh.positions[i].to_f32_array();
+            let nrm = p.mesh.normals[i].to_f32_array();
+            let col = p.mesh.colors[i];
+            vbuf[0..4].copy_from_slice(&pos[0].to_le_bytes());
+            vbuf[4..8].copy_from_slice(&pos[1].to_le_bytes());
+            vbuf[8..12].copy_from_slice(&pos[2].to_le_bytes());
+            vbuf[12..16].copy_from_slice(&nrm[0].to_le_bytes());
+            vbuf[16..20].copy_from_slice(&nrm[1].to_le_bytes());
+            vbuf[20..24].copy_from_slice(&nrm[2].to_le_bytes());
+            vbuf[24..28].copy_from_slice(&col[0].to_le_bytes());
+            vbuf[28..32].copy_from_slice(&col[1].to_le_bytes());
+            vbuf[32..36].copy_from_slice(&col[2].to_le_bytes());
+            vbuf[36..40].copy_from_slice(&col[3].to_le_bytes());
+            out.extend_from_slice(&vbuf);
         }
+        let mut tbuf = [0u8; 12];
         for &[a, b, c] in &p.mesh.triangles {
             assert!((a as usize) < vc && (b as usize) < vc && (c as usize) < vc);
-            out.extend_from_slice(&a.to_le_bytes());
-            out.extend_from_slice(&b.to_le_bytes());
-            out.extend_from_slice(&c.to_le_bytes());
+            tbuf[0..4].copy_from_slice(&a.to_le_bytes());
+            tbuf[4..8].copy_from_slice(&b.to_le_bytes());
+            tbuf[8..12].copy_from_slice(&c.to_le_bytes());
+            out.extend_from_slice(&tbuf);
         }
     }
 
@@ -215,23 +223,19 @@ pub fn read_scene_plinthbin(bytes: &[u8]) -> Result<Scene, String> {
             triangles: Vec::with_capacity(tc),
             material_ids: vec![0u32; tc],
         };
-        for _ in 0..vc {
-            let px = r.read_f32()? as f64;
-            let py = r.read_f32()? as f64;
-            let pz = r.read_f32()? as f64;
-            let nx = r.read_f32()? as f64;
-            let ny = r.read_f32()? as f64;
-            let nz = r.read_f32()? as f64;
-            let col = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
-            mesh.positions.push(Vec3::new(px, py, pz));
-            mesh.normals.push(Vec3::new(nx, ny, nz));
-            mesh.colors.push(col);
+        let v_slice = r.take(v_bytes)?;
+        for ch in v_slice.chunks_exact(40) {
+            let f = |off: usize| f32::from_le_bytes(ch[off..off + 4].try_into().unwrap());
+            mesh.positions.push(Vec3::new(f(0) as f64, f(4) as f64, f(8) as f64));
+            mesh.normals.push(Vec3::new(f(12) as f64, f(16) as f64, f(20) as f64));
+            mesh.colors.push([f(24), f(28), f(32), f(36)]);
         }
         let vc_u32 = vc as u32;
-        for _ in 0..tc {
-            let a = r.read_u32()?;
-            let b = r.read_u32()?;
-            let c = r.read_u32()?;
+        let t_slice = r.take(t_bytes)?;
+        for ch in t_slice.chunks_exact(12) {
+            let a = u32::from_le_bytes(ch[0..4].try_into().unwrap());
+            let b = u32::from_le_bytes(ch[4..8].try_into().unwrap());
+            let c = u32::from_le_bytes(ch[8..12].try_into().unwrap());
             if a >= vc_u32 || b >= vc_u32 || c >= vc_u32 {
                 return Err("plinthbin triangle index out of range".into());
             }
