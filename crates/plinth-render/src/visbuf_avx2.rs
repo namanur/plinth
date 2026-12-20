@@ -18,6 +18,38 @@ pub const HIZ_TILE_H: usize = 8;
 const SUBPIXEL_BITS: i32 = 4;
 const SUBPIXEL_SCALE: f32 = (1 << SUBPIXEL_BITS) as f32;
 
+/// 256-byte (2,048-bit) coarse-tile occlusion mask for 64x64 screen tiles.
+/// Bit layout: `bit_idx = ty * tiles_x + tx` (`word = bit_idx >> 6`, `bit = bit_idx & 63`).
+/// At 4K (`3840x2160`), `tiles_x = 60, tiles_y = 34` (`2040 <= 2048` tiles).
+pub type OpaqueTileMask = [u64; 32];
+
+/// Returns `true` if the coarse tile at linear index `bit_idx` is completely occluded
+/// by an opaque 2D overlay. Indices `>= 2048` always return `false` (never skipped).
+#[inline(always)]
+pub fn is_tile_occluded(mask: &OpaqueTileMask, bit_idx: usize) -> bool {
+    if bit_idx >= 2048 {
+        return false;
+    }
+    ((mask[bit_idx >> 6] >> (bit_idx & 63)) & 1) != 0
+}
+
+/// Counts how many coarse tiles inside the `[bins_x x bins_y]` grid are marked occluded.
+#[inline]
+pub fn count_occluded_tiles(mask: &OpaqueTileMask, bins_x: usize, bins_y: usize) -> usize {
+    let max_bits = (bins_x.saturating_mul(bins_y)).min(2048);
+    let full_words = max_bits >> 6;
+    let rem_bits = max_bits & 63;
+    let mut count = 0usize;
+    for &w in &mask[..full_words] {
+        count += w.count_ones() as usize;
+    }
+    if rem_bits != 0 {
+        let tail_mask = (1u64 << rem_bits) - 1;
+        count += (mask[full_words] & tail_mask).count_ones() as usize;
+    }
+    count
+}
+
 /// Packs a 14-bit `draw_id` and 18-bit `tri_id` into a non-zero `R32Uint` visibility ID.
 /// `0` is reserved for background sky.
 #[inline]
@@ -288,21 +320,40 @@ impl VisFramebuffer {
     /// with 64x64 coarse tile binning and `std::thread::scope` parallelism across tile rows.
     /// Falls back to `rasterize_visbuffer_scalar` when AVX2 is unavailable.
     pub fn rasterize_visbuffer(&mut self, scene_tris: &[VisTri]) {
+        self.rasterize_visbuffer_masked(scene_tris, None);
+    }
+
+    /// Rasterizes `scene_tris` into the visibility buffer, skipping any 64x64 coarse tile
+    /// whose bit is set in `opaque_tile_mask` (zero binning, clearing, or pixel writes).
+    pub fn rasterize_visbuffer_masked(
+        &mut self,
+        scene_tris: &[VisTri],
+        opaque_tile_mask: Option<&OpaqueTileMask>,
+    ) {
         #[cfg(target_arch = "x86_64")]
         {
             if is_x86_feature_detected!("avx2") {
                 // SAFETY: runtime check confirms AVX2 support.
                 unsafe {
-                    self.rasterize_visbuffer_avx2_tiled(scene_tris);
+                    self.rasterize_visbuffer_avx2_tiled_masked(scene_tris, opaque_tile_mask);
                 }
                 return;
             }
         }
-        self.rasterize_visbuffer_scalar(scene_tris);
+        self.rasterize_visbuffer_scalar_masked(scene_tris, opaque_tile_mask);
     }
 
     /// Bit-exact scalar reference rasterizer with top-left fill rule and `i64` edge setup.
     pub fn rasterize_visbuffer_scalar(&mut self, scene_tris: &[VisTri]) {
+        self.rasterize_visbuffer_scalar_masked(scene_tris, None);
+    }
+
+    /// Bit-exact scalar reference rasterizer with optional 64x64 `opaque_tile_mask` skipping.
+    pub fn rasterize_visbuffer_scalar_masked(
+        &mut self,
+        scene_tris: &[VisTri],
+        opaque_tile_mask: Option<&OpaqueTileMask>,
+    ) {
         let width = self.width;
         let height = self.height;
         if width == 0 || height == 0 || scene_tris.is_empty() {
@@ -315,53 +366,63 @@ impl VisFramebuffer {
             .collect();
 
         let bins_x = self.bins_x;
+        let bins_y = self.bins_y;
         let frame_gen = self.frame_gen;
 
         for setup in setups.iter().flatten() {
             let bx0 = (setup.min_x as usize) / COARSE_TILE_SIZE;
             let by0 = (setup.min_y as usize) / COARSE_TILE_SIZE;
             let bx1 = ((setup.max_x as usize) / COARSE_TILE_SIZE).min(bins_x - 1);
-            let by1 = ((setup.max_y as usize) / COARSE_TILE_SIZE).min(self.bins_y - 1);
+            let by1 = ((setup.max_y as usize) / COARSE_TILE_SIZE).min(bins_y - 1);
             for by in by0..=by1 {
+                let tile_py0 = by * COARSE_TILE_SIZE;
+                let tile_py1 = (tile_py0 + COARSE_TILE_SIZE).min(height);
+                let ry0 = tile_py0.max(setup.min_y as usize);
+                let ry1 = tile_py1.min(setup.max_y as usize + 1);
                 for bx in bx0..=bx1 {
                     let t_idx = by * bins_x + bx;
+                    if let Some(mask) = opaque_tile_mask {
+                        if is_tile_occluded(mask, t_idx) {
+                            continue;
+                        }
+                    }
+                    let tile_px0 = bx * COARSE_TILE_SIZE;
+                    let tile_px1 = (tile_px0 + COARSE_TILE_SIZE).min(width);
                     if self.tile_gen[t_idx] != frame_gen {
                         self.tile_gen[t_idx] = frame_gen;
-                        let ty0 = by * COARSE_TILE_SIZE;
-                        let ty1 = (ty0 + COARSE_TILE_SIZE).min(height);
-                        let tx0 = bx * COARSE_TILE_SIZE;
-                        let tx1 = (tx0 + COARSE_TILE_SIZE).min(width);
-                        for ty in ty0..ty1 {
+                        for ty in tile_py0..tile_py1 {
                             let off = ty * width;
-                            self.vis_id[off + tx0..off + tx1].fill(0);
-                            self.depth[off + tx0..off + tx1].fill(0.0);
+                            self.vis_id[off + tile_px0..off + tile_px1].fill(0);
+                            self.depth[off + tile_px0..off + tile_px1].fill(0.0);
                         }
                     }
-                }
-            }
 
-            for y in setup.min_y..=setup.max_y {
-                let py = y as i64;
-                let row_off = (y as usize) * width;
-                let mut e0 = setup.edge0_at(setup.min_x as i64, py);
-                let mut e1 = setup.edge1_at(setup.min_x as i64, py);
-                let mut e2 = setup.edge2_at(setup.min_x as i64, py);
+                    let rx0 = tile_px0.max(setup.min_x as usize);
+                    let rx1 = tile_px1.min(setup.max_x as usize + 1);
+                    for y in ry0..ry1 {
+                        let py = y as i64;
+                        let row_off = y * width;
+                        let mut e0 = setup.edge0_at(rx0 as i64, py);
+                        let mut e1 = setup.edge1_at(rx0 as i64, py);
+                        let mut e2 = setup.edge2_at(rx0 as i64, py);
 
-                for x in setup.min_x..=setup.max_x {
-                    let inside0 = e0 > 0 || (e0 == 0 && setup.tl0);
-                    let inside1 = e1 > 0 || (e1 == 0 && setup.tl1);
-                    let inside2 = e2 > 0 || (e2 == 0 && setup.tl2);
-                    if inside0 && inside1 && inside2 {
-                        let z = setup.eval_depth_scalar(x as f32 + 0.5, y as f32 + 0.5);
-                        let idx = row_off + x as usize;
-                        if z > self.depth[idx] {
-                            self.depth[idx] = z;
-                            self.vis_id[idx] = setup.vis_id;
+                        for x in rx0..rx1 {
+                            let inside0 = e0 > 0 || (e0 == 0 && setup.tl0);
+                            let inside1 = e1 > 0 || (e1 == 0 && setup.tl1);
+                            let inside2 = e2 > 0 || (e2 == 0 && setup.tl2);
+                            if inside0 && inside1 && inside2 {
+                                let z = setup.eval_depth_scalar(x as f32 + 0.5, y as f32 + 0.5);
+                                let idx = row_off + x;
+                                if z > self.depth[idx] {
+                                    self.depth[idx] = z;
+                                    self.vis_id[idx] = setup.vis_id;
+                                }
+                            }
+                            e0 += setup.a0;
+                            e1 += setup.a1;
+                            e2 += setup.a2;
                         }
                     }
-                    e0 += setup.a0;
-                    e1 += setup.a1;
-                    e2 += setup.a2;
                 }
             }
         }
@@ -369,10 +430,15 @@ impl VisFramebuffer {
 
     /// AVX2 tiled rasterizer: 64x64 coarse tile bins (flat CSR storage, 2 allocs total),
     /// lazy per-tile generation clear (only touches tiles hit by geometry),
-    /// `std::thread::scope` parallel tile rows, and 8x8 L1D-resident micro-tiles.
+    /// `std::thread::scope` parallel tile rows, 8x8 L1D-resident micro-tiles,
+    /// and optional Late Materialization `opaque_tile_mask` skipping.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn rasterize_visbuffer_avx2_tiled(&mut self, scene_tris: &[VisTri]) {
+    unsafe fn rasterize_visbuffer_avx2_tiled_masked(
+        &mut self,
+        scene_tris: &[VisTri],
+        opaque_tile_mask: Option<&OpaqueTileMask>,
+    ) {
         let width = self.width;
         let height = self.height;
         if width == 0 || height == 0 || scene_tris.is_empty() {
@@ -400,7 +466,13 @@ impl VisFramebuffer {
                 for by in by0..=by1 {
                     let row = by * bins_x;
                     for bx in bx0..=bx1 {
-                        bin_counts[row + bx] += 1;
+                        let idx = row + bx;
+                        if let Some(mask) = opaque_tile_mask {
+                            if is_tile_occluded(mask, idx) {
+                                continue;
+                            }
+                        }
+                        bin_counts[idx] += 1;
                     }
                 }
             }
@@ -429,6 +501,11 @@ impl VisFramebuffer {
                     let row = by * bins_x;
                     for bx in bx0..=bx1 {
                         let idx = row + bx;
+                        if let Some(mask) = opaque_tile_mask {
+                            if is_tile_occluded(mask, idx) {
+                                continue;
+                            }
+                        }
                         let pos = bin_cursor[idx];
                         bin_tris[pos] = i as u32;
                         bin_cursor[idx] = pos + 1;
@@ -497,14 +574,15 @@ impl VisFramebuffer {
                     let gen_row = std::slice::from_raw_parts_mut(rp.tile_gen, rp.tile_gen_len);
                     let bin_row = by * bins_x;
 
-                    // Pre-clear contiguous runs of stale active tiles in one linear pass per row
+                    // Pre-clear contiguous runs of stale active unoccluded tiles in one linear pass per row
                     // so `vis_row` + `depth_row` (1.875 MiB at 4K) stay hot in L2 cache without
                     // strided per-tile 256 B clears thrashing DRAM pages and hardware prefetchers.
                     let mut run_start_bx: Option<usize> = None;
                     let mut any_active = false;
                     for bx in 0..bins_x {
                         let b_idx = bin_row + bx;
-                        let active = bin_offsets_ref[b_idx] != bin_offsets_ref[b_idx + 1];
+                        let occluded = opaque_tile_mask.map_or(false, |m| is_tile_occluded(m, b_idx));
+                        let active = !occluded && bin_offsets_ref[b_idx] != bin_offsets_ref[b_idx + 1];
                         if active {
                             any_active = true;
                         }
@@ -548,6 +626,11 @@ impl VisFramebuffer {
 
                     for bx in 0..bins_x {
                         let b_idx = bin_row + bx;
+                        if let Some(mask) = opaque_tile_mask {
+                            if is_tile_occluded(mask, b_idx) {
+                                continue;
+                            }
+                        }
                         let start = bin_offsets_ref[b_idx];
                         let end = bin_offsets_ref[b_idx + 1];
                         if start == end {
@@ -614,6 +697,20 @@ impl VisFramebuffer {
         sky_top: [f32; 3],
         sky_horizon: [f32; 3],
     ) {
+        self.resolve_visbuffer_masked(scene_tris, mode, sun_dir, sky_top, sky_horizon, None);
+    }
+
+    /// Single-pass deferred resolve supporting all 4 Plinth render modes, skipping
+    /// any 64x64 coarse tile marked occluded in `opaque_tile_mask`.
+    pub fn resolve_visbuffer_masked(
+        &mut self,
+        scene_tris: &[VisTri],
+        mode: RenderMode,
+        sun_dir: [f32; 3],
+        sky_top: [f32; 3],
+        sky_horizon: [f32; 3],
+        opaque_tile_mask: Option<&OpaqueTileMask>,
+    ) {
         let w = self.width;
         let h = self.height;
         if w == 0 || h == 0 {
@@ -633,6 +730,7 @@ impl VisFramebuffer {
             sky_horizon,
             &mut self.rgb,
             3,
+            opaque_tile_mask,
         );
     }
 
@@ -646,6 +744,29 @@ impl VisFramebuffer {
         sky_top: [f32; 3],
         sky_horizon: [f32; 3],
         out_rgba: &mut [u8],
+    ) {
+        self.resolve_visbuffer_rgba8_masked(
+            scene_tris,
+            mode,
+            sun_dir,
+            sky_top,
+            sky_horizon,
+            out_rgba,
+            None,
+        );
+    }
+
+    /// Single-pass deferred resolve writing directly to RGBA8 (`alpha = 255`), skipping
+    /// any 64x64 coarse tile marked occluded in `opaque_tile_mask`.
+    pub fn resolve_visbuffer_rgba8_masked(
+        &self,
+        scene_tris: &[VisTri],
+        mode: RenderMode,
+        sun_dir: [f32; 3],
+        sky_top: [f32; 3],
+        sky_horizon: [f32; 3],
+        out_rgba: &mut [u8],
+        opaque_tile_mask: Option<&OpaqueTileMask>,
     ) {
         let w = self.width;
         let h = self.height;
@@ -667,6 +788,67 @@ impl VisFramebuffer {
             sky_horizon,
             out_rgba,
             4,
+            opaque_tile_mask,
+        );
+    }
+
+    /// Full frame visibility-buffer render (clear -> rasterize -> deferred resolve to `self.rgb`).
+    pub fn render_scene(
+        &mut self,
+        scene_tris: &[VisTri],
+        mode: RenderMode,
+        sun_dir: [f32; 3],
+        sky_top: [f32; 3],
+        sky_horizon: [f32; 3],
+    ) {
+        self.render_scene_masked(scene_tris, mode, sun_dir, sky_top, sky_horizon, None);
+    }
+
+    /// Full frame visibility-buffer render with optional 256-byte `opaque_tile_mask`
+    /// Late Materialization tile-occlusion skipping (clear -> rasterize -> resolve to `self.rgb`).
+    pub fn render_scene_masked(
+        &mut self,
+        scene_tris: &[VisTri],
+        mode: RenderMode,
+        sun_dir: [f32; 3],
+        sky_top: [f32; 3],
+        sky_horizon: [f32; 3],
+        opaque_tile_mask: Option<&OpaqueTileMask>,
+    ) {
+        self.clear_vis_depth();
+        self.rasterize_visbuffer_masked(scene_tris, opaque_tile_mask);
+        self.resolve_visbuffer_masked(
+            scene_tris,
+            mode,
+            sun_dir,
+            sky_top,
+            sky_horizon,
+            opaque_tile_mask,
+        );
+    }
+
+    /// Full frame visibility-buffer render writing directly to RGBA8 (`alpha = 255`)
+    /// with optional 256-byte `opaque_tile_mask` Late Materialization tile-occlusion skipping.
+    pub fn render_scene_rgba8_masked(
+        &mut self,
+        scene_tris: &[VisTri],
+        mode: RenderMode,
+        sun_dir: [f32; 3],
+        sky_top: [f32; 3],
+        sky_horizon: [f32; 3],
+        out_rgba: &mut [u8],
+        opaque_tile_mask: Option<&OpaqueTileMask>,
+    ) {
+        self.clear_vis_depth();
+        self.rasterize_visbuffer_masked(scene_tris, opaque_tile_mask);
+        self.resolve_visbuffer_rgba8_masked(
+            scene_tris,
+            mode,
+            sun_dir,
+            sky_top,
+            sky_horizon,
+            out_rgba,
+            opaque_tile_mask,
         );
     }
 }
@@ -943,6 +1125,7 @@ fn resolve_visbuffer_bands(
     sky_horizon: [f32; 3],
     out_buf: &mut [u8],
     bpp: usize,
+    opaque_tile_mask: Option<&OpaqueTileMask>,
 ) {
     let sun = normalize3(sun_dir);
     let view = [0.0f32, 0.0, 1.0];
@@ -1021,6 +1204,11 @@ fn resolve_visbuffer_bands(
             if mode != RenderMode::FreestyleInk {
                 let row_vis = &vis_id[y * w..(y + 1) * w];
                 for bx in 0..bins_x {
+                    if let Some(mask) = opaque_tile_mask {
+                        if is_tile_occluded(mask, by * bins_x + bx) {
+                            continue;
+                        }
+                    }
                     let tx0 = bx * COARSE_TILE_SIZE;
                     let tx1 = (tx0 + COARSE_TILE_SIZE).min(w);
 
@@ -1193,6 +1381,11 @@ fn resolve_visbuffer_bands(
             };
 
             for bx in 0..bins_x {
+                if let Some(mask) = opaque_tile_mask {
+                    if is_tile_occluded(mask, by * bins_x + bx) {
+                        continue;
+                    }
+                }
                 let tx0 = bx * COARSE_TILE_SIZE;
                 let tx1 = (tx0 + COARSE_TILE_SIZE).min(w);
 
@@ -2208,5 +2401,339 @@ mod tests {
         hiz2.rasterize_occluder_aabb(4, 0, 20, 7, 0.80);
         assert!(hiz2.is_aabb_occluded(8, 2, 16, 6, 0.50));
         assert!(!hiz2.is_aabb_occluded(0, 2, 16, 6, 0.50));
+    }
+
+    fn set_tile_bit(mask: &mut OpaqueTileMask, tx: usize, ty: usize, bins_x: usize) {
+        let idx = ty * bins_x + tx;
+        assert!(idx < 2048, "tile index {idx} exceeds 2048-bit mask");
+        mask[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    #[test]
+    fn test_opaque_tile_mask_unoccluded_bit_exact_parity() {
+        let scene = make_scene();
+        let w = 200;
+        let h = 130;
+        let bins_x = (w + COARSE_TILE_SIZE - 1) / COARSE_TILE_SIZE; // 4
+        let bins_y = (h + COARSE_TILE_SIZE - 1) / COARSE_TILE_SIZE; // 3
+
+        let mut mask = [0u64; 32];
+        // Occlude tiles (0, 0), (1, 1), and (3, 2)
+        set_tile_bit(&mut mask, 0, 0, bins_x);
+        set_tile_bit(&mut mask, 1, 1, bins_x);
+        set_tile_bit(&mut mask, 3, 2, bins_x);
+        assert_eq!(count_occluded_tiles(&mask, bins_x, bins_y), 3);
+
+        let sun = [0.4, 0.7, 0.55];
+        let sky_top = [0.12, 0.28, 0.65];
+        let sky_horizon = [0.75, 0.82, 0.92];
+
+        for mode in [
+            RenderMode::LitPbr,
+            RenderMode::ClayDirector,
+            RenderMode::CadWireframe,
+        ] {
+            let mut fb_ref = VisFramebuffer::new(w, h);
+            fb_ref.render_scene(&scene, mode, sun, sky_top, sky_horizon);
+
+            let mut fb_masked = VisFramebuffer::new(w, h);
+            // Fill buffers with sentinels to prove occluded tiles are never touched.
+            fb_masked.vis_id.fill(0xDEAD_BEEF);
+            fb_masked.depth.fill(-1.0);
+            fb_masked.rgb.fill(0xAA);
+            fb_masked.render_scene_masked(&scene, mode, sun, sky_top, sky_horizon, Some(&mask));
+
+            let mut fb_scalar = VisFramebuffer::new(w, h);
+            fb_scalar.vis_id.fill(0xDEAD_BEEF);
+            fb_scalar.depth.fill(-1.0);
+            fb_scalar.rasterize_visbuffer_scalar_masked(&scene, Some(&mask));
+
+            for y in 0..h {
+                for x in 0..w {
+                    let b_idx = (y / COARSE_TILE_SIZE) * bins_x + (x / COARSE_TILE_SIZE);
+                    let px = y * w + x;
+                    let rgb_off = px * 3;
+                    if is_tile_occluded(&mask, b_idx) {
+                        assert_eq!(fb_masked.vis_id[px], 0xDEAD_BEEF, "occluded vis_id touched at ({x},{y})");
+                        assert_eq!(fb_masked.depth[px], -1.0, "occluded depth touched at ({x},{y})");
+                        assert_eq!(
+                            &fb_masked.rgb[rgb_off..rgb_off + 3],
+                            &[0xAA, 0xAA, 0xAA],
+                            "occluded rgb touched at ({x},{y})"
+                        );
+                        assert_eq!(fb_scalar.vis_id[px], 0xDEAD_BEEF, "scalar occluded vis_id touched");
+                        assert_eq!(fb_scalar.depth[px], -1.0, "scalar occluded depth touched");
+                    } else {
+                        assert_eq!(
+                            &fb_masked.rgb[rgb_off..rgb_off + 3],
+                            &fb_ref.rgb[rgb_off..rgb_off + 3],
+                            "mode {:?} rgb mismatch on unoccluded pixel ({x},{y})",
+                            mode
+                        );
+                        assert_eq!(
+                            fb_masked.vis_id[px], fb_scalar.vis_id[px],
+                            "AVX2/scalar masked vis_id mismatch at ({x},{y})"
+                        );
+                        assert_eq!(
+                            fb_masked.depth[px], fb_scalar.depth[px],
+                            "AVX2/scalar masked depth mismatch at ({x},{y})"
+                        );
+                        if fb_ref.tile_gen[b_idx] == fb_ref.frame_gen {
+                            assert_eq!(fb_masked.vis_id[px], fb_ref.vis_id[px]);
+                            assert_eq!(fb_masked.depth[px], fb_ref.depth[px]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_opaque_tile_mask_no_stale_pixel_ghosting_across_frames() {
+        let w = 128;
+        let h = 128;
+        let bins_x = w / COARSE_TILE_SIZE; // 2
+        let sun = [0.4, 0.7, 0.55];
+        let sky_top = [0.10, 0.25, 0.60];
+        let sky_horizon = [0.70, 0.80, 0.90];
+
+        // Scene A covers tile (0, 0) in bright red.
+        let scene_a = vec![VisTri::from_screen(
+            0,
+            0,
+            [
+                [0.0, 0.0, 0.5, 1.0],
+                [64.0, 0.0, 0.5, 1.0],
+                [64.0, 64.0, 0.5, 1.0],
+            ],
+            [[0.0, 0.0, 1.0]; 3],
+            [[0.95, 0.05, 0.05]; 3],
+            0.0,
+            0.5,
+        )];
+        // Scene B covers tile (0, 0) with a smaller green triangle (leaving rest of tile as sky).
+        let scene_b = vec![VisTri::from_screen(
+            1,
+            0,
+            [
+                [10.0, 10.0, 0.3, 1.0],
+                [50.0, 10.0, 0.3, 1.0],
+                [30.0, 50.0, 0.3, 1.0],
+            ],
+            [[0.0, 0.0, 1.0]; 3],
+            [[0.05, 0.90, 0.15]; 3],
+            0.0,
+            0.5,
+        )];
+
+        let mut fb = VisFramebuffer::new(w, h);
+        // Frame 1: unoccluded scene A populates tile (0, 0).
+        fb.render_scene_masked(&scene_a, RenderMode::LitPbr, sun, sky_top, sky_horizon, None);
+        let gen_after_f1 = fb.tile_gen[0];
+        assert_eq!(gen_after_f1, fb.frame_gen);
+
+        // Frame 2: tile (0, 0) becomes occluded during scene B.
+        let mut mask = [0u64; 32];
+        set_tile_bit(&mut mask, 0, 0, bins_x);
+        // Paint sentinel in rgb of tile (0, 0) to confirm resolve skips writing it.
+        for y in 0..64 {
+            for x in 0..64 {
+                let off = (y * w + x) * 3;
+                fb.rgb[off..off + 3].copy_from_slice(&[0x55, 0x66, 0x77]);
+            }
+        }
+        fb.render_scene_masked(&scene_b, RenderMode::LitPbr, sun, sky_top, sky_horizon, Some(&mask));
+        assert_eq!(fb.tile_gen[0], gen_after_f1, "occluded tile_gen must not advance");
+        assert_eq!(&fb.rgb[0..3], &[0x55, 0x66, 0x77], "occluded tile rgb must not be overwritten");
+
+        // Frame 3: tile (0, 0) becomes unoccluded again with scene B -> must match fresh frame!
+        fb.render_scene_masked(&scene_b, RenderMode::LitPbr, sun, sky_top, sky_horizon, None);
+        let mut fb_fresh_b = VisFramebuffer::new(w, h);
+        fb_fresh_b.render_scene(&scene_b, RenderMode::LitPbr, sun, sky_top, sky_horizon);
+        assert_eq!(fb.rgb, fb_fresh_b.rgb, "stale pixel ghosting detected after unmasking scene B");
+
+        // Frame 4: toggle occluded for one more frame, then unoccluded with empty scene (sky only).
+        fb.render_scene_masked(&scene_a, RenderMode::LitPbr, sun, sky_top, sky_horizon, Some(&mask));
+        fb.render_scene_masked(&[], RenderMode::LitPbr, sun, sky_top, sky_horizon, None);
+        let mut fb_fresh_sky = VisFramebuffer::new(w, h);
+        fb_fresh_sky.render_scene(&[], RenderMode::LitPbr, sun, sky_top, sky_horizon);
+        assert_eq!(fb.rgb, fb_fresh_sky.rgb, "stale pixel ghosting detected on sky-only unmask");
+    }
+
+    #[test]
+    fn bench_4k_opaque_tile_mask_40pct_occlusion() {
+        let w = 3840usize;
+        let h = 2160usize;
+        let bins_x = (w + COARSE_TILE_SIZE - 1) / COARSE_TILE_SIZE; // 60
+        let bins_y = (h + COARSE_TILE_SIZE - 1) / COARSE_TILE_SIZE; // 34
+        let total_tiles = bins_x * bins_y;
+        assert_eq!(bins_x, 60);
+        assert_eq!(bins_y, 34);
+        assert_eq!(total_tiles, 2040);
+        assert!(total_tiles <= 2048);
+
+        // Build a dense 4K scene covering the screen with overlapping triangles using
+        // varying vertex normals/albedos so per-pixel deferred shading does real work.
+        let mut scene = Vec::with_capacity(2400);
+        let cols = 30usize;
+        let rows = 18usize;
+        let cw = w as f32 / cols as f32;
+        let ch = h as f32 / rows as f32;
+        let mut tri_id = 0u32;
+        for layer in 0..2 {
+            let z_base = 0.25 + layer as f32 * 0.35;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let x0 = c as f32 * cw - 4.0;
+                    let y0 = r as f32 * ch - 4.0;
+                    let x1 = x0 + cw + 8.0;
+                    let y1 = y0 + ch + 8.0;
+                    let cr = ((c * 17 + layer * 91) % 255) as f32 / 255.0;
+                    let cg = ((r * 29 + layer * 53) % 255) as f32 / 255.0;
+                    let cb = (((c + r) * 19 + layer * 37) % 255) as f32 / 255.0;
+                    let n0 = [0.2, 0.3, 0.9];
+                    let n1 = [-0.2, 0.4, 0.88];
+                    let n2 = [0.1, -0.3, 0.94];
+                    scene.push(VisTri::from_screen(
+                        layer as u32,
+                        tri_id,
+                        [
+                            [x0, y0, z_base, 0.8],
+                            [x1, y0, z_base + 0.04, 0.9],
+                            [x1, y1, z_base + 0.08, 1.0],
+                        ],
+                        [n0, n1, n2],
+                        [[cr, cg, cb], [cb, cr, cg], [cg, cb, cr]],
+                        0.35,
+                        0.4,
+                    ));
+                    tri_id += 1;
+                    scene.push(VisTri::from_screen(
+                        layer as u32,
+                        tri_id,
+                        [
+                            [x0, y0, z_base, 0.8],
+                            [x1, y1, z_base + 0.08, 1.0],
+                            [x0, y1, z_base + 0.02, 0.85],
+                        ],
+                        [n0, n2, n1],
+                        [[cr, cg, cb], [cg, cb, cr], [cb, cr, cg]],
+                        0.35,
+                        0.4,
+                    ));
+                    tri_id += 1;
+                }
+            }
+        }
+
+        // Mark ~40% of 4K tiles (816 / 2040 = 40.0%) as occluded by opaque 2D overlays
+        // (left sidebar + bottom panel + right card).
+        let mut mask = [0u64; 32];
+        let mut occluded = 0usize;
+        let target_occluded = (total_tiles * 40) / 100; // 816
+        for ty in 0..bins_y {
+            for tx in 0..bins_x {
+                if occluded < target_occluded {
+                    set_tile_bit(&mut mask, tx, ty, bins_x);
+                    occluded += 1;
+                }
+            }
+        }
+        let skipped = count_occluded_tiles(&mask, bins_x, bins_y);
+        assert_eq!(skipped, target_occluded);
+
+        let sun = [0.4, 0.7, 0.55];
+        let sky_top = [0.12, 0.28, 0.65];
+        let sky_horizon = [0.75, 0.82, 0.92];
+
+        let mut fb = VisFramebuffer::new_vis_only(w, h);
+        let mut out_rgba = vec![0u8; w * h * 4];
+
+        // Warmup
+        fb.render_scene_rgba8_masked(
+            &scene,
+            RenderMode::LitPbr,
+            sun,
+            sky_top,
+            sky_horizon,
+            &mut out_rgba,
+            None,
+        );
+        fb.render_scene_rgba8_masked(
+            &scene,
+            RenderMode::LitPbr,
+            sun,
+            sky_top,
+            sky_horizon,
+            &mut out_rgba,
+            Some(&mask),
+        );
+
+        let iters = 10usize;
+        let mut unmasked_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            fb.render_scene_rgba8_masked(
+                &scene,
+                RenderMode::LitPbr,
+                sun,
+                sky_top,
+                sky_horizon,
+                &mut out_rgba,
+                None,
+            );
+            unmasked_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let mut masked_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            fb.render_scene_rgba8_masked(
+                &scene,
+                RenderMode::LitPbr,
+                sun,
+                sky_top,
+                sky_horizon,
+                &mut out_rgba,
+                Some(&mask),
+            );
+            masked_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        unmasked_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        masked_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med_unmasked = unmasked_ms[iters / 2];
+        let med_masked = masked_ms[iters / 2];
+        let avg_unmasked: f64 = unmasked_ms.iter().sum::<f64>() / iters as f64;
+        let avg_masked: f64 = masked_ms.iter().sum::<f64>() / iters as f64;
+        let speedup_med = med_unmasked / med_masked;
+        let pct_saved = (1.0 - med_masked / med_unmasked) * 100.0;
+
+        println!(
+            "[4K VisBuf Late Materialization Bench] res={}x{} tris={} tiles={}/{} ({:.1}% occluded)",
+            w,
+            h,
+            scene.len(),
+            skipped,
+            total_tiles,
+            (skipped as f64 / total_tiles as f64) * 100.0
+        );
+        println!(
+            "  unmasked (mask=None): median={:.2} ms  avg={:.2} ms  min={:.2} ms",
+            med_unmasked, avg_unmasked, unmasked_ms[0]
+        );
+        println!(
+            "  masked   (40% occl.): median={:.2} ms  avg={:.2} ms  min={:.2} ms",
+            med_masked, avg_masked, masked_ms[0]
+        );
+        println!(
+            "  speedup={:.2}x  time_saved={:.1}%  skipped_tiles={}",
+            speedup_med, pct_saved, skipped
+        );
+
+        assert!(
+            med_masked < med_unmasked,
+            "expected 40% occlusion mask to reduce 4K render time (unmasked={med_unmasked:.2}ms, masked={med_masked:.2}ms)"
+        );
     }
 }

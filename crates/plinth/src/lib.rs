@@ -14,6 +14,9 @@ pub use plinth_core;
 pub use plinth_lint;
 pub use plinth_mcp;
 pub use plinth_render;
+pub use plinth_render::visbuf_avx2::{
+    count_occluded_tiles, is_tile_occluded, OpaqueTileMask, RenderMode, VisFramebuffer, VisTri,
+};
 pub use plinth_strokes;
 pub use plinth_vehicle;
 
