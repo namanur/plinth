@@ -1,6 +1,7 @@
 //! Plinth Core: pure-Rust, zero-dependency, Y-up meter 3D geometry & glTF 2.0 kernel.
 
 pub mod glb;
+pub mod plinthbin;
 
 use std::f64::consts::PI;
 use std::fmt::Write as _;
@@ -166,12 +167,6 @@ pub fn fnv1a_64_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Computes the 64-bit FNV-1a hash of `bytes`.
-#[inline]
-pub fn fnv1a_64(bytes: &[u8]) -> u64 {
-    fnv1a_64_bytes(FNV1A_64_OFFSET, bytes)
-}
-
 /// Appends a JSON-quoted string to `out`, escaping quotes, backslashes, and control characters.
 pub fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
@@ -199,7 +194,54 @@ pub fn push_json_f64(out: &mut String, v: f64) {
         out.push_str("0.0");
         return;
     }
-    let v = if v == 0.0 { 0.0 } else { v };
+    if v == 0.0 {
+        out.push_str("0.0");
+        return;
+    }
+    // Fast stack-formatted path for common bounded floats (exact to 1e-6, avoids core::fmt::float).
+    let av = v.abs();
+    if av >= 1e-4 && av < 1e9 {
+        let scaled = (av * 1_000_000.0).round();
+        if (scaled * 1e-6 - av).abs() <= 1e-11 * av.max(1.0) {
+            let mut n = scaled as u64;
+            if v < 0.0 {
+                out.push('-');
+            }
+            let int_part = n / 1_000_000;
+            let mut frac = (n % 1_000_000) as u32;
+            let mut buf = [0u8; 20];
+            let mut len = 0usize;
+            if int_part == 0 {
+                buf[0] = b'0';
+                len = 1;
+            } else {
+                n = int_part;
+                while n > 0 {
+                    buf[len] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    len += 1;
+                }
+                buf[..len].reverse();
+            }
+            out.push_str(std::str::from_utf8(&buf[..len]).unwrap());
+            out.push('.');
+            if frac == 0 {
+                out.push('0');
+            } else {
+                let mut fbuf = [b'0'; 6];
+                for i in (0..6).rev() {
+                    fbuf[i] = b'0' + (frac % 10) as u8;
+                    frac /= 10;
+                }
+                let mut flen = 6;
+                while flen > 1 && fbuf[flen - 1] == b'0' {
+                    flen -= 1;
+                }
+                out.push_str(std::str::from_utf8(&fbuf[..flen]).unwrap());
+            }
+            return;
+        }
+    }
     let start = out.len();
     let _ = write!(out, "{v}");
     if !out[start..].bytes().any(|b| b == b'.' || b == b'e' || b == b'E') {
@@ -779,8 +821,11 @@ mod tests {
 
     #[test]
     fn shared_helpers_hash_json_and_vec3() {
-        assert_eq!(fnv1a_64(b""), FNV1A_64_OFFSET);
-        assert_eq!(fnv1a_64(b"plinth"), fnv1a_64_bytes(fnv1a_64(b"pli"), b"nth"));
+        assert_eq!(fnv1a_64_bytes(FNV1A_64_OFFSET, b""), FNV1A_64_OFFSET);
+        assert_eq!(
+            fnv1a_64_bytes(FNV1A_64_OFFSET, b"plinth"),
+            fnv1a_64_bytes(fnv1a_64_bytes(FNV1A_64_OFFSET, b"pli"), b"nth")
+        );
 
         let mut s = String::new();
         push_json_str(&mut s, "a\"b\\c\n\r\t\u{08}\u{0c}\u{01}");

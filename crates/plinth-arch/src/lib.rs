@@ -380,7 +380,6 @@ pub fn build_building(spec: &BuildingSpec, scene: &mut Scene) -> Vec<Anchor> {
     let ox = finite(spec.origin.x, 0.0);
     let oy = finite(spec.origin.y, 0.0);
     let oz = finite(spec.origin.z, 0.0);
-    let origin = Vec3::new(ox, oy, oz);
     let width = finite(spec.width, 1.0).max(0.2);
     let depth = finite(spec.depth, 1.0).max(0.2);
     let hw = width * 0.5;
@@ -774,7 +773,6 @@ pub fn build_building(spec: &BuildingSpec, scene: &mut Scene) -> Vec<Anchor> {
         pos: Vec3::new(ox, roof_top, oz),
         forward: Vec3::Y,
     });
-    let _ = origin;
     anchors
 }
 

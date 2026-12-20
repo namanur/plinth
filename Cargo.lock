@@ -11,7 +11,6 @@ dependencies = [
  "plinth-cam",
  "plinth-core",
  "plinth-lint",
- "plinth-mcp",
  "plinth-render",
  "plinth-strokes",
 ]
@@ -59,10 +58,6 @@ version = "0.3.0"
 dependencies = [
  "plinth-core",
 ]
-
-[[package]]
-name = "plinth-mcp"
-version = "0.3.0"
 
 [[package]]
 name = "plinth-render"
