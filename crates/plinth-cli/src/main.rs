@@ -571,16 +571,15 @@ fn main() {
             );
             fs::create_dir_all(&out_dir).expect("failed to create output dir");
 
+            let prof = env::var_os("PLINTH_PROFILE").is_some();
+            let t0 = std::time::Instant::now();
             let (scene, anchors, look_rig, shots) = build_city_corner_set();
+            let t1 = std::time::Instant::now();
             let glb_path = out_dir.join("city_demo.glb");
             let strokes_path = out_dir.join("city_strokes.json");
             let shots_path = out_dir.join("city_shots.json");
             let anchors_path = out_dir.join("city_anchors.json");
             let audit_path = out_dir.join("city_audit.json");
-
-            let glb_tmp = glb_path.with_extension("tmp");
-            scene.export_glb(&glb_tmp).expect("failed to export city GLB");
-            fs::rename(&glb_tmp, &glb_path).expect("failed atomic rename GLB");
 
             let stroke_cfg = StrokeConfig {
                 crease_angle_deg: 34.0,
@@ -588,24 +587,58 @@ fn main() {
                 include_material_seams: true,
                 max_chain_turn_deg: 55.0,
             };
+
+            let glb_tmp = glb_path.with_extension("tmp");
+            let tg0 = std::time::Instant::now();
+            scene.export_glb(&glb_tmp).expect("failed to export city GLB");
+            fs::rename(&glb_tmp, &glb_path).expect("failed atomic rename GLB");
+            let tg1 = std::time::Instant::now();
+
+            let ts0 = std::time::Instant::now();
             let polylines = extract_scene_strokes(&scene, &stroke_cfg);
-            atomic_write(&strokes_path, strokes_to_json(&polylines).as_bytes()).expect("write strokes");
-            atomic_write(&shots_path, shot_list_to_json(&look_rig, &shots).as_bytes()).expect("write shots");
-            atomic_write(&anchors_path, anchors_to_json(&anchors).as_bytes()).expect("write anchors");
+            let ts1 = std::time::Instant::now();
+            let strokes_json = strokes_to_json(&polylines);
+            let ts2 = std::time::Instant::now();
+            atomic_write(&strokes_path, strokes_json.as_bytes()).expect("write strokes");
+            atomic_write(&shots_path, shot_list_to_json(&look_rig, &shots).as_bytes())
+                .expect("write shots");
+            atomic_write(&anchors_path, anchors_to_json(&anchors).as_bytes())
+                .expect("write anchors");
+            let ts3 = std::time::Instant::now();
 
+            let ta0 = std::time::Instant::now();
             let receipt = audit_scene(&scene);
-            atomic_write(&audit_path, receipt_to_json(&receipt).as_bytes()).expect("write audit");
+            let ta1 = std::time::Instant::now();
+            atomic_write(&audit_path, receipt_to_json(&receipt).as_bytes())
+                .expect("write audit");
 
+            let tc0 = std::time::Instant::now();
             let mut cam_issues = Vec::new();
             for s in &shots {
                 cam_issues.extend(lint_shot_clearances(s, &scene, 24, 0.25));
             }
+            let tc1 = std::time::Instant::now();
+
+            if prof {
+                eprintln!(
+                    "PROFILE ms: build={:.2} glb={:.2} extract_strokes={:.2} strokes_to_json={:.2} write_json={:.2} audit={:.2} cam_lint={:.2} wall_total={:.2}",
+                    (t1 - t0).as_secs_f64() * 1000.0,
+                    (tg1 - tg0).as_secs_f64() * 1000.0,
+                    (ts1 - ts0).as_secs_f64() * 1000.0,
+                    (ts2 - ts1).as_secs_f64() * 1000.0,
+                    (ts3 - ts2).as_secs_f64() * 1000.0,
+                    (ta1 - ta0).as_secs_f64() * 1000.0,
+                    (tc1 - tc0).as_secs_f64() * 1000.0,
+                    (tc1 - t0).as_secs_f64() * 1000.0,
+                );
+            }
+            let polyline_count = polylines.len();
 
             println!(
                 "Plinth city-demo (Hero Gemini Craft) built:\n  GLB:      {}\n  Strokes:  {} ({} chained polylines)\n  Shots:    {} ({} cinema shots, {} camera lint issues)\n  Anchors:  {} ({} semantic anchors)\n  Audit:    {} (hash={}, status={:?}, issues={})\n  Geometry: {} parts, {} verts, {} tris",
                 glb_path.display(),
                 strokes_path.display(),
-                polylines.len(),
+                polyline_count,
                 shots_path.display(),
                 shots.len(),
                 cam_issues.len(),

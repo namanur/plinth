@@ -27,13 +27,25 @@ fn escape_json(s: &str) -> String {
 }
 
 pub fn write_scene_glb(scene: &Scene, path: &Path) -> io::Result<()> {
-    let mut bin: Vec<u8> = Vec::new();
-    let mut buffer_views: Vec<String> = Vec::new();
-    let mut accessors: Vec<String> = Vec::new();
-    let mut materials: Vec<String> = Vec::new();
-    let mut meshes: Vec<String> = Vec::new();
-    let mut nodes: Vec<String> = Vec::new();
-    let mut root_node_indices: Vec<usize> = Vec::new();
+    let mut est_bin = 0usize;
+    for part in &scene.parts {
+        let m = &part.mesh;
+        if !m.positions.is_empty() && !m.triangles.is_empty() {
+            est_bin += m.positions.len() * 12
+                + m.normals.len() * 12
+                + m.colors.len() * 16
+                + m.triangles.len() * 12
+                + 16;
+        }
+    }
+    let mut bin: Vec<u8> = Vec::with_capacity(est_bin);
+    let n_parts = scene.parts.len();
+    let mut buffer_views: Vec<String> = Vec::with_capacity(n_parts * 4);
+    let mut accessors: Vec<String> = Vec::with_capacity(n_parts * 4);
+    let mut materials: Vec<String> = Vec::with_capacity(n_parts);
+    let mut meshes: Vec<String> = Vec::with_capacity(n_parts);
+    let mut nodes: Vec<String> = Vec::with_capacity(n_parts);
+    let mut root_node_indices: Vec<usize> = Vec::with_capacity(n_parts);
 
     for (part_idx, part) in scene.parts.iter().enumerate() {
         let m = &part.mesh;

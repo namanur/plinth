@@ -71,12 +71,26 @@ pub struct AuditReceipt {
 }
 
 pub fn audit_scene(scene: &Scene) -> AuditReceipt {
-    let scene_hash = hash_scene(scene);
-    let mut issues = Vec::new();
-
-    check_ground_dip(scene, &mut issues);
-    check_floating_parts(scene, &mut issues);
-    check_flush_faces(scene, &mut issues);
+    let (scene_hash, issues) = std::thread::scope(|s| {
+        let h_hash = s.spawn(|| hash_scene(scene));
+        let mut issues = Vec::new();
+        let boxes: Vec<Option<Aabb>> = scene
+            .parts
+            .iter()
+            .map(|p| {
+                let bb = p.mesh.aabb();
+                if bb.is_valid() {
+                    Some(bb)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        check_ground_dip_with_boxes(scene, &boxes, &mut issues);
+        check_floating_parts_with_boxes(scene, &boxes, &mut issues);
+        check_flush_faces_with_boxes(scene, &boxes, &mut issues);
+        (h_hash.join().expect("hash worker panicked"), issues)
+    });
 
     let status = if issues.is_empty() {
         ReceiptStatus::Holds
@@ -93,15 +107,14 @@ pub fn audit_scene(scene: &Scene) -> AuditReceipt {
     }
 }
 
-fn check_ground_dip(scene: &Scene, issues: &mut Vec<LintIssue>) {
-    for part in &scene.parts {
+fn check_ground_dip_with_boxes(scene: &Scene, boxes: &[Option<Aabb>], issues: &mut Vec<LintIssue>) {
+    for (part, bb_opt) in scene.parts.iter().zip(boxes.iter()) {
         if part.role == PartRole::Floor {
             continue;
         }
-        let bb = part.mesh.aabb();
-        if !bb.is_valid() {
+        let Some(bb) = *bb_opt else {
             continue;
-        }
+        };
         if bb.min.y < GROUND_DIP_LIMIT {
             issues.push(LintIssue {
                 code: LintCode::GroundDip,
@@ -117,20 +130,11 @@ fn check_ground_dip(scene: &Scene, issues: &mut Vec<LintIssue>) {
     }
 }
 
-fn check_floating_parts(scene: &Scene, issues: &mut Vec<LintIssue>) {
-    let boxes: Vec<Option<Aabb>> = scene
-        .parts
-        .iter()
-        .map(|p| {
-            let bb = p.mesh.aabb();
-            if bb.is_valid() {
-                Some(bb)
-            } else {
-                None
-            }
-        })
-        .collect();
-
+fn check_floating_parts_with_boxes(
+    scene: &Scene,
+    boxes: &[Option<Aabb>],
+    issues: &mut Vec<LintIssue>,
+) {
     for (i, part) in scene.parts.iter().enumerate() {
         if matches!(part.role, PartRole::Roof | PartRole::Wall | PartRole::Floor) {
             continue;
@@ -142,11 +146,11 @@ fn check_floating_parts(scene: &Scene, issues: &mut Vec<LintIssue>) {
             continue;
         }
 
-        let supported = scene.parts.iter().enumerate().any(|(j, _)| {
+        let supported = boxes.iter().enumerate().any(|(j, obb_opt)| {
             if i == j {
                 return false;
             }
-            let Some(obb) = boxes[j] else {
+            let Some(obb) = *obb_opt else {
                 return false;
             };
             if !xz_footprint_overlaps(&bb, &obb) {
@@ -171,6 +175,7 @@ fn check_floating_parts(scene: &Scene, issues: &mut Vec<LintIssue>) {
     }
 }
 
+#[inline]
 fn xz_footprint_overlaps(a: &Aabb, b: &Aabb) -> bool {
     let eps = 1e-9;
     a.min.x <= b.max.x + eps
@@ -190,20 +195,22 @@ struct Tri {
 
 fn collect_triangles(mesh: &Mesh) -> Vec<Tri> {
     let mut out = Vec::with_capacity(mesh.triangles.len());
+    let n_pos = mesh.positions.len();
     for &[ia, ib, ic] in &mesh.triangles {
         let (ia, ib, ic) = (ia as usize, ib as usize, ic as usize);
-        if ia >= mesh.positions.len() || ib >= mesh.positions.len() || ic >= mesh.positions.len() {
+        if ia >= n_pos || ib >= n_pos || ic >= n_pos {
             continue;
         }
         let p0 = mesh.positions[ia];
         let p1 = mesh.positions[ib];
         let p2 = mesh.positions[ic];
         let raw_n = p1.sub(p0).cross(p2.sub(p0));
-        let len = raw_n.len();
-        if len < 1e-12 {
+        let len_sq = raw_n.len_sq();
+        if len_sq < 1e-24 {
             continue;
         }
-        let n = raw_n.scale(1.0 / len);
+        let inv = 1.0 / len_sq.sqrt();
+        let n = Vec3::new(raw_n.x * inv, raw_n.y * inv, raw_n.z * inv);
         let d = n.dot(p0);
         let aabb_min = p0.min(p1).min(p2);
         let aabb_max = p0.max(p1).max(p2);
@@ -218,85 +225,308 @@ fn collect_triangles(mesh: &Mesh) -> Vec<Tri> {
     out
 }
 
-fn check_flush_faces(scene: &Scene, issues: &mut Vec<LintIssue>) {
-    let tris: Vec<Vec<Tri>> = scene
-        .parts
-        .iter()
-        .map(|part| collect_triangles(&part.mesh))
-        .collect();
-    let boxes: Vec<Option<Aabb>> = scene
-        .parts
-        .iter()
-        .map(|p| {
-            let bb = p.mesh.aabb();
-            if bb.is_valid() {
-                Some(bb)
-            } else {
-                None
-            }
-        })
-        .collect();
+#[inline]
+fn tri_overlaps_box(t: &Tri, bmin: Vec3, bmax: Vec3) -> bool {
+    !(t.aabb_max.x < bmin.x
+        || t.aabb_min.x > bmax.x
+        || t.aabb_max.y < bmin.y
+        || t.aabb_min.y > bmax.y
+        || t.aabb_max.z < bmin.z
+        || t.aabb_min.z > bmax.z)
+}
 
-    for i in 0..scene.parts.len() {
-        for j in (i + 1)..scene.parts.len() {
-            let (Some(bba), Some(bbb)) = (boxes[i], boxes[j]) else {
-                continue;
-            };
-            if bba.clearance_to(&bbb) > FLUSH_NORMAL_OFFSET + 1e-9 {
-                continue;
-            }
-            if let Some((nudge, _msg)) = first_flush_between(&tris[i], &tris[j]) {
-                let a = &scene.parts[i];
-                let b = &scene.parts[j];
-                issues.push(LintIssue {
-                    code: LintCode::FlushFaces,
-                    part_a: a.name.clone(),
-                    part_b: Some(b.name.clone()),
-                    message: format!(
-                        "parts '{}' and '{}' have coplanar overlapping faces within {:.4} m normal offset",
-                        a.name, b.name, FLUSH_NORMAL_OFFSET
-                    ),
-                    nudge: Some(nudge),
-                });
-            }
-        }
+#[inline]
+fn axis_val(v: Vec3, axis: usize) -> f64 {
+    match axis {
+        0 => v.x,
+        1 => v.y,
+        _ => v.z,
     }
 }
 
-fn first_flush_between(a_tris: &[Tri], b_tris: &[Tri]) -> Option<(Vec3, String)> {
-    for ta in a_tris {
-        for tb in b_tris {
-            let dot = ta.n.dot(tb.n);
-            if dot < 0.9999 {
-                continue;
-            }
-            let offset = (ta.n.dot(tb.p[0]) - ta.d).abs();
-            if offset > FLUSH_NORMAL_OFFSET {
-                continue;
-            }
-            let eps = 1e-9;
-            if ta.aabb_max.x < tb.aabb_min.x - eps
-                || tb.aabb_max.x < ta.aabb_min.x - eps
-                || ta.aabb_max.y < tb.aabb_min.y - eps
-                || tb.aabb_max.y < ta.aabb_min.y - eps
-                || ta.aabb_max.z < tb.aabb_min.z - eps
-                || tb.aabb_max.z < ta.aabb_min.z - eps
+struct BvhNode {
+    min: Vec3,
+    max: Vec3,
+    left: u32,  // if count > 0, start index in `indices`
+    right: u32, // if count == 0, right child index
+    count: u32, // 0 = internal node, >0 = leaf
+}
+
+struct TriBvh {
+    nodes: Vec<BvhNode>,
+    indices: Vec<u32>,
+}
+
+impl TriBvh {
+    fn build(tris: &[Tri], indices: Vec<u32>) -> Self {
+        let mut nodes = Vec::with_capacity(indices.len() / 2 + 4);
+        let mut indices = indices;
+        let len = indices.len();
+        if len > 0 {
+            Self::build_node(tris, &mut indices, &mut nodes, 0, len);
+        }
+        Self { nodes, indices }
+    }
+
+    fn build_node(
+        tris: &[Tri],
+        indices: &mut [u32],
+        nodes: &mut Vec<BvhNode>,
+        start: usize,
+        end: usize,
+    ) -> u32 {
+        let mut bmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut bmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &idx in &indices[start..end] {
+            let t = &tris[idx as usize];
+            bmin = bmin.min(t.aabb_min);
+            bmax = bmax.max(t.aabb_max);
+        }
+        let node_idx = nodes.len() as u32;
+        let count = end - start;
+        if count <= 8 {
+            nodes.push(BvhNode {
+                min: bmin,
+                max: bmax,
+                left: start as u32,
+                right: 0,
+                count: count as u32,
+            });
+            return node_idx;
+        }
+        let ext = bmax.sub(bmin);
+        let axis = if ext.x >= ext.y && ext.x >= ext.z {
+            0
+        } else if ext.y >= ext.z {
+            1
+        } else {
+            2
+        };
+        let mid = start + count / 2;
+        indices[start..end].select_nth_unstable_by(count / 2, |&ia, &ib| {
+            let ca = axis_val(tris[ia as usize].aabb_min, axis)
+                + axis_val(tris[ia as usize].aabb_max, axis);
+            let cb = axis_val(tris[ib as usize].aabb_min, axis)
+                + axis_val(tris[ib as usize].aabb_max, axis);
+            ca.total_cmp(&cb)
+        });
+        nodes.push(BvhNode {
+            min: bmin,
+            max: bmax,
+            left: 0,
+            right: 0,
+            count: 0,
+        });
+        let left = Self::build_node(tris, indices, nodes, start, mid);
+        let right = Self::build_node(tris, indices, nodes, mid, end);
+        nodes[node_idx as usize].left = left;
+        nodes[node_idx as usize].right = right;
+        node_idx
+    }
+
+    fn first_flush(&self, tris: &[Tri], ta: &Tri, eps: f64) -> Option<(Vec3, String)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let qmin = Vec3::new(ta.aabb_min.x - eps, ta.aabb_min.y - eps, ta.aabb_min.z - eps);
+        let qmax = Vec3::new(ta.aabb_max.x + eps, ta.aabb_max.y + eps, ta.aabb_max.z + eps);
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            if node.max.x < qmin.x
+                || node.min.x > qmax.x
+                || node.max.y < qmin.y
+                || node.min.y > qmax.y
+                || node.max.z < qmin.z
+                || node.min.z > qmax.z
             {
                 continue;
             }
-            let drop = dominant_drop_axis(ta.n);
-            let pa = project_tri(&ta.p, drop);
-            let pb = project_tri(&tb.p, drop);
-            if triangles_overlap_2d(&pa, &pb) {
-                let nudge = ta.n.scale(FLUSH_NUDGE);
-                return Some((
-                    nudge,
-                    format!("normal offset {:.6} m", offset),
-                ));
+            if node.count > 0 {
+                let s = node.left as usize;
+                let e = s + node.count as usize;
+                for &idx in &self.indices[s..e] {
+                    let tb = &tris[idx as usize];
+                    let dot = ta.n.dot(tb.n);
+                    if dot < 0.9999 {
+                        continue;
+                    }
+                    let offset = (ta.n.dot(tb.p[0]) - ta.d).abs();
+                    if offset > FLUSH_NORMAL_OFFSET {
+                        continue;
+                    }
+                    if ta.aabb_max.x < tb.aabb_min.x - eps
+                        || tb.aabb_max.x < ta.aabb_min.x - eps
+                        || ta.aabb_max.y < tb.aabb_min.y - eps
+                        || tb.aabb_max.y < ta.aabb_min.y - eps
+                        || ta.aabb_max.z < tb.aabb_min.z - eps
+                        || tb.aabb_max.z < ta.aabb_min.z - eps
+                    {
+                        continue;
+                    }
+                    let drop = dominant_drop_axis(ta.n);
+                    let pa = project_tri(&ta.p, drop);
+                    let pb = project_tri(&tb.p, drop);
+                    if triangles_overlap_2d(&pa, &pb) {
+                        let nudge = ta.n.scale(FLUSH_NUDGE);
+                        return Some((nudge, format!("normal offset {:.6} m", offset)));
+                    }
+                }
+            } else {
+                stack[sp] = node.right;
+                sp += 1;
+                stack[sp] = node.left;
+                sp += 1;
+            }
+        }
+        None
+    }
+}
+
+fn check_flush_faces_with_boxes(
+    scene: &Scene,
+    boxes: &[Option<Aabb>],
+    issues: &mut Vec<LintIssue>,
+) {
+    let n = scene.parts.len();
+    let pad = FLUSH_NORMAL_OFFSET + 1e-9;
+
+    // Collect candidate overlapping pairs first so we only build triangles for involved parts.
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut needed = vec![false; n];
+    for i in 0..n {
+        let Some(bba) = boxes[i] else {
+            continue;
+        };
+        for j in (i + 1)..n {
+            let Some(bbb) = boxes[j] else {
+                continue;
+            };
+            if bba.clearance_to(&bbb) <= pad {
+                pairs.push((i, j));
+                needed[i] = true;
+                needed[j] = true;
             }
         }
     }
-    None
+    if pairs.is_empty() {
+        return;
+    }
+
+    let mut tris: Vec<Option<Vec<Tri>>> = (0..n).map(|_| None).collect();
+    for i in 0..n {
+        if needed[i] {
+            tris[i] = Some(collect_triangles(&scene.parts[i].mesh));
+        }
+    }
+
+    let eps = 1e-9;
+    let mut a_cand: Vec<u32> = Vec::new();
+    let mut b_cand: Vec<u32> = Vec::new();
+
+    for (i, j) in pairs {
+        let (Some(bba), Some(bbb)) = (boxes[i], boxes[j]) else {
+            continue;
+        };
+        let a_tris = tris[i].as_deref().unwrap();
+        let b_tris = tris[j].as_deref().unwrap();
+
+        // Intersection AABB expanded by FLUSH_NORMAL_OFFSET + eps
+        let imin = Vec3::new(
+            bba.min.x.max(bbb.min.x) - pad,
+            bba.min.y.max(bbb.min.y) - pad,
+            bba.min.z.max(bbb.min.z) - pad,
+        );
+        let imax = Vec3::new(
+            bba.max.x.min(bbb.max.x) + pad,
+            bba.max.y.min(bbb.max.y) + pad,
+            bba.max.z.min(bbb.max.z) + pad,
+        );
+
+        a_cand.clear();
+        for (ti, t) in a_tris.iter().enumerate() {
+            if tri_overlaps_box(t, imin, imax) {
+                a_cand.push(ti as u32);
+            }
+        }
+        if a_cand.is_empty() {
+            continue;
+        }
+
+        b_cand.clear();
+        for (ti, t) in b_tris.iter().enumerate() {
+            if tri_overlaps_box(t, imin, imax) {
+                b_cand.push(ti as u32);
+            }
+        }
+        if b_cand.is_empty() {
+            continue;
+        }
+
+        let found = if a_cand.len() * b_cand.len() <= 256 {
+            let mut hit = None;
+            'outer: for &ia in &a_cand {
+                let ta = &a_tris[ia as usize];
+                for &ib in &b_cand {
+                    let tb = &b_tris[ib as usize];
+                    let dot = ta.n.dot(tb.n);
+                    if dot < 0.9999 {
+                        continue;
+                    }
+                    let offset = (ta.n.dot(tb.p[0]) - ta.d).abs();
+                    if offset > FLUSH_NORMAL_OFFSET {
+                        continue;
+                    }
+                    if ta.aabb_max.x < tb.aabb_min.x - eps
+                        || tb.aabb_max.x < ta.aabb_min.x - eps
+                        || ta.aabb_max.y < tb.aabb_min.y - eps
+                        || tb.aabb_max.y < ta.aabb_min.y - eps
+                        || ta.aabb_max.z < tb.aabb_min.z - eps
+                        || tb.aabb_max.z < ta.aabb_min.z - eps
+                    {
+                        continue;
+                    }
+                    let drop = dominant_drop_axis(ta.n);
+                    let pa = project_tri(&ta.p, drop);
+                    let pb = project_tri(&tb.p, drop);
+                    if triangles_overlap_2d(&pa, &pb) {
+                        hit = Some((ta.n.scale(FLUSH_NUDGE), format!("normal offset {:.6} m", offset)));
+                        break 'outer;
+                    }
+                }
+            }
+            hit
+        } else {
+            let bvh = TriBvh::build(b_tris, b_cand.clone());
+            let mut hit = None;
+            for &ia in &a_cand {
+                if let Some(res) = bvh.first_flush(b_tris, &a_tris[ia as usize], eps) {
+                    hit = Some(res);
+                    break;
+                }
+            }
+            hit
+        };
+
+        if let Some((nudge, _msg)) = found {
+            let a = &scene.parts[i];
+            let b = &scene.parts[j];
+            issues.push(LintIssue {
+                code: LintCode::FlushFaces,
+                part_a: a.name.clone(),
+                part_b: Some(b.name.clone()),
+                message: format!(
+                    "parts '{}' and '{}' have coplanar overlapping faces within {:.4} m normal offset",
+                    a.name, b.name, FLUSH_NORMAL_OFFSET
+                ),
+                nudge: Some(nudge),
+            });
+        }
+    }
 }
 
 fn dominant_drop_axis(n: Vec3) -> usize {
