@@ -1,6 +1,6 @@
 //! Pure-std binary glTF 2.0 (.glb) exporter for Plinth scenes.
 
-use crate::Scene;
+use crate::{push_json_str, Scene};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
@@ -11,18 +11,9 @@ fn pad4(buf: &mut Vec<u8>, byte: u8) {
     }
 }
 
-fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
+fn json_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    push_json_str(&mut out, s);
     out
 }
 
@@ -57,8 +48,8 @@ pub fn write_scene_glb(scene: &Scene, path: &Path) -> io::Result<()> {
         let mat_idx = materials.len();
         let bc = part.material.base_color;
         materials.push(format!(
-            "{{\"name\":\"{}\",\"doubleSided\":{},\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{:.5},{:.5},{:.5},{:.5}],\"metallicFactor\":{:.4},\"roughnessFactor\":{:.4}}}}}",
-            escape_json(&part.material.name),
+            "{{\"name\":{},\"doubleSided\":{},\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{:.5},{:.5},{:.5},{:.5}],\"metallicFactor\":{:.4},\"roughnessFactor\":{:.4}}}}}",
+            json_quoted(&part.material.name),
             part.material.double_sided,
             bc[0], bc[1], bc[2], bc[3],
             part.material.metallic,
@@ -154,8 +145,8 @@ pub fn write_scene_glb(scene: &Scene, path: &Path) -> io::Result<()> {
 
         let mesh_idx = meshes.len();
         meshes.push(format!(
-            "{{\"name\":\"{}_mesh\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"COLOR_0\":{}}},\"indices\":{},\"material\":{}}}]}}",
-            escape_json(&part.name),
+            "{{\"name\":{},\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"COLOR_0\":{}}},\"indices\":{},\"material\":{}}}]}}",
+            json_quoted(&format!("{}_mesh", part.name)),
             pos_acc,
             nrm_acc,
             col_acc,
@@ -166,8 +157,8 @@ pub fn write_scene_glb(scene: &Scene, path: &Path) -> io::Result<()> {
         let node_idx = nodes.len();
         let role_str = format!("{:?}", part.role);
         nodes.push(format!(
-            "{{\"name\":\"{}\",\"mesh\":{},\"extras\":{{\"role\":\"{}\",\"partIndex\":{}}}}}",
-            escape_json(&part.name),
+            "{{\"name\":{},\"mesh\":{},\"extras\":{{\"role\":\"{}\",\"partIndex\":{}}}}}",
+            json_quoted(&part.name),
             mesh_idx,
             role_str,
             part_idx

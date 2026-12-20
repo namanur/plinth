@@ -1,13 +1,11 @@
 //! Deterministic structural linting, fail-closed receipts, and content-addressed
 //! program revisions for Plinth scenes. Pure Rust `std` + `plinth_core`.
 
-use plinth_core::{Aabb, Mesh, PartRole, Scene, Vec3};
+use plinth_core::{
+    fnv1a_64_bytes, push_json_f64, push_json_str, Aabb, Mesh, PartRole, Scene, Vec3,
+    FNV1A_64_OFFSET,
+};
 use std::fmt::Write as _;
-use std::fs;
-use std::path::PathBuf;
-
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x100_0000_01b3;
 const HASH_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 const GROUND_DIP_LIMIT: f64 = -0.002;
@@ -592,10 +590,7 @@ fn triangles_overlap_2d(a: &[[f64; 2]; 3], b: &[[f64; 2]; 3]) -> bool {
 }
 
 fn fnv_bytes(h: &mut u64, bytes: &[u8]) {
-    for &b in bytes {
-        *h ^= b as u64;
-        *h = h.wrapping_mul(FNV_PRIME);
-    }
+    *h = fnv1a_64_bytes(*h, bytes);
 }
 
 fn fnv_u64(h: &mut u64, v: u64) {
@@ -616,7 +611,7 @@ fn format_ref(h: u64) -> String {
 }
 
 fn hash_scene(scene: &Scene) -> String {
-    let mut h = FNV_OFFSET;
+    let mut h = FNV1A_64_OFFSET;
     fnv_u64(&mut h, scene.parts.len() as u64);
     for part in &scene.parts {
         fnv_str(&mut h, &part.name);
@@ -716,100 +711,6 @@ pub fn receipt_to_json(r: &AuditReceipt) -> String {
     let _ = write!(s, "{}", r.triangle_count);
     s.push('}');
     s
-}
-
-fn push_json_f64(s: &mut String, v: f64) {
-    if v.is_finite() {
-        let _ = write!(s, "{}", v);
-    } else {
-        s.push_str("0.0");
-    }
-}
-
-fn push_json_str(s: &mut String, v: &str) {
-    s.push('"');
-    for ch in v.chars() {
-        match ch {
-            '"' => s.push_str("\\\""),
-            '\\' => s.push_str("\\\\"),
-            '\n' => s.push_str("\\n"),
-            '\r' => s.push_str("\\r"),
-            '\t' => s.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(s, "\\u{:04x}", c as u32);
-            }
-            c => s.push(c),
-        }
-    }
-    s.push('"');
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ProgramStore {
-    dir: Option<PathBuf>,
-}
-
-impl ProgramStore {
-    pub fn new() -> Self {
-        Self { dir: None }
-    }
-
-    pub fn open(dir: impl Into<PathBuf>) -> std::io::Result<Self> {
-        let dir = dir.into();
-        fs::create_dir_all(&dir)?;
-        Ok(Self { dir: Some(dir) })
-    }
-
-    pub fn dir(&self) -> Option<&PathBuf> {
-        self.dir.as_ref()
-    }
-
-    pub fn hash_source(src: &str) -> String {
-        let mut h = FNV_OFFSET;
-        fnv_bytes(&mut h, src.as_bytes());
-        format_ref(h)
-    }
-
-    pub fn anchored_edit(src: &str, old_str: &str, new_str: &str) -> Result<(String, String), String> {
-        if old_str.is_empty() {
-            return Err("anchor is empty".to_string());
-        }
-        let matches = src.match_indices(old_str).count();
-        if matches == 0 {
-            return Err("anchor not found".to_string());
-        }
-        if matches > 1 {
-            return Err(format!("anchor ambiguous: {} matches", matches));
-        }
-        let new_source = src.replacen(old_str, new_str, 1);
-        let new_ref = Self::hash_source(&new_source);
-        Ok((new_ref, new_source))
-    }
-
-    pub fn save_source(&self, src: &str) -> std::io::Result<String> {
-        let r = Self::hash_source(src);
-        if let Some(dir) = &self.dir {
-            let path = dir.join(format!("{}.rs", r));
-            if !path.exists() {
-                let tmp = dir.join(format!("{}.rs.tmp", r));
-                fs::write(&tmp, src)?;
-                fs::rename(tmp, path)?;
-            }
-        }
-        Ok(r)
-    }
-
-    pub fn load_source(&self, source_ref: &str) -> std::io::Result<Option<String>> {
-        let Some(dir) = &self.dir else {
-            return Ok(None);
-        };
-        let path = dir.join(format!("{}.rs", source_ref));
-        match fs::read_to_string(path) {
-            Ok(s) => Ok(Some(s)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -991,41 +892,5 @@ mod tests {
         assert!(json.contains("\"issues\":[]"));
         assert!(json.contains("\"part_count\":4"));
         assert!(json.contains("\"triangle_count\":48"));
-    }
-
-    #[test]
-    fn program_store_hash_and_atomic_anchored_edit() {
-        let src = "part floor {\n  material plaster;\n}\n";
-        let h1 = ProgramStore::hash_source(src);
-        let h2 = ProgramStore::hash_source(src);
-        assert_eq!(h1, h2);
-        assert!(h1.starts_with("p_"));
-        assert_eq!(h1.len(), 14);
-        assert_eq!(&h1[2..], h1[2..].to_ascii_lowercase());
-        assert_ne!(h1, ProgramStore::hash_source("part floor {}"));
-
-        let (new_ref, new_src) =
-            ProgramStore::anchored_edit(src, "material plaster;", "material oak;").unwrap();
-        assert_eq!(new_src, "part floor {\n  material oak;\n}\n");
-        assert_eq!(new_ref, ProgramStore::hash_source(&new_src));
-        assert_ne!(new_ref, h1);
-        assert_eq!(src, "part floor {\n  material plaster;\n}\n");
-
-        let missing = ProgramStore::anchored_edit(src, "material marble;", "material oak;");
-        assert!(missing.is_err());
-        let ambiguous =
-            ProgramStore::anchored_edit("aa aa", "aa", "bb");
-        assert!(ambiguous.is_err());
-        let empty = ProgramStore::anchored_edit(src, "", "x");
-        assert!(empty.is_err());
-
-        let dir = std::env::temp_dir().join(format!("plinth_store_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let store = ProgramStore::open(&dir).unwrap();
-        let stored_ref = store.save_source(&new_src).unwrap();
-        assert_eq!(stored_ref, new_ref);
-        assert_eq!(store.load_source(&stored_ref).unwrap(), Some(new_src));
-        assert_eq!(store.load_source("p_000000000000").unwrap(), None);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,14 +1,13 @@
 //! Plinth Render: zero-dependency, Chrome-less pure-Rust CPU PBR rasterizer.
 //! Outputs RGB24 frames ready to pipe directly to `ffmpeg -f rawvideo -pix_fmt rgb24`.
 
-pub mod revz_ibl;
 pub mod visbuf_avx2;
 
 pub use visbuf_avx2::{
     count_occluded_tiles, is_tile_occluded, OpaqueTileMask, RenderMode, VisFramebuffer, VisTri,
 };
 
-use plinth_core::{Scene, Vec3};
+use plinth_core::{dot3, normalize3, Scene, Vec3};
 
 const NEAR: f32 = 0.15;
 const FAR: f32 = 200.0;
@@ -128,17 +127,6 @@ struct ShadeParams {
 }
 
 #[inline]
-fn normalize3(v: [f32; 3]) -> [f32; 3] {
-    let l2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-    if l2 > 1e-20 {
-        let inv = 1.0 / l2.sqrt();
-        [v[0] * inv, v[1] * inv, v[2] * inv]
-    } else {
-        [0.0, 1.0, 0.0]
-    }
-}
-
-#[inline]
 fn shade_fragment(
     n_world: [f32; 3],
     world_pos: [f32; 3],
@@ -158,7 +146,7 @@ fn shade_fragment(
     } else {
         [-view_ray[0], -view_ray[1], -view_ray[2]]
     };
-    let ndv = n[0] * v_dir[0] + n[1] * v_dir[1] + n[2] * v_dir[2];
+    let ndv = dot3(n, v_dir);
     if params.double_sided && ndv < 0.0 {
         n = [-n[0], -n[1], -n[2]];
     }
@@ -178,7 +166,7 @@ fn shade_fragment(
         params.diffuse[2] * ambient[2] * 0.42,
     ];
 
-    let ndl_raw = n[0] * sun_dir[0] + n[1] * sun_dir[1] + n[2] * sun_dir[2];
+    let ndl_raw = dot3(n, sun_dir);
     if ndl_raw > 0.0 {
         let ndl = ndl_raw;
         col[0] += params.diffuse[0] * sun_color[0] * ndl;
@@ -197,8 +185,8 @@ fn shade_fragment(
             h[1] /= hl;
             h[2] /= hl;
         }
-        let ndh = (n[0] * h[0] + n[1] * h[1] + n[2] * h[2]).max(0.0);
-        let vdh = (v_dir[0] * h[0] + v_dir[1] * h[1] + v_dir[2] * h[2]).max(0.0);
+        let ndh = dot3(n, h).max(0.0);
+        let vdh = dot3(v_dir, h).max(0.0);
         if ndh > 0.0 {
             let spec_pow = ndh.powf(params.shininess);
             let norm = (params.shininess + 8.0) / 8.0;
@@ -447,7 +435,7 @@ pub fn render_scene_frame(
                 sky_horizon[1] + (sky_top[1] - sky_horizon[1]) * t,
                 sky_horizon[2] + (sky_top[2] - sky_horizon[2]) * t,
             ];
-            let cosang = (dir[0] * sun_dir[0] + dir[1] * sun_dir[1] + dir[2] * sun_dir[2]).max(0.0);
+            let cosang = dot3(dir, sun_dir).max(0.0);
             if cosang > 0.0 {
                 let glow = cosang.powf(256.0) * 1.4 + cosang.powf(16.0) * 0.12;
                 col[0] += sun_color[0] * glow;
