@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "plinth"
-version = "0.3.0"
+version = "0.0.1"
 dependencies = [
  "plinth-arch",
  "plinth-botany",
@@ -17,28 +17,28 @@ dependencies = [
 
 [[package]]
 name = "plinth-arch"
-version = "0.3.0"
+version = "0.0.1"
 dependencies = [
  "plinth-core",
 ]
 
 [[package]]
 name = "plinth-botany"
-version = "0.3.0"
+version = "0.0.1"
 dependencies = [
  "plinth-core",
 ]
 
 [[package]]
 name = "plinth-cam"
-version = "0.3.0"
+version = "0.0.1"
 dependencies = [
  "plinth-core",
 ]
 
 [[package]]
 name = "plinth-cli"
-version = "0.3.0"
+version = "0.0.1"
 dependencies = [
  "plinth-arch",
  "plinth-botany",
@@ -50,25 +50,25 @@ dependencies = [
 
 [[package]]
 name = "plinth-core"
-version = "0.3.0"
+version = "0.0.1"
 
 [[package]]
 name = "plinth-lint"
-version = "0.3.0"
+version = "0.0.1"
 dependencies = [
  "plinth-core",
 ]
 
 [[package]]
 name = "plinth-render"
-version = "0.3.0"
+version = "0.0.1"
 dependencies = [
  "plinth-core",
 ]
 
 [[package]]
 name = "plinth-strokes"
-version = "0.3.0"
+version = "0.0.1"
 dependencies = [
  "plinth-core",
 ]
