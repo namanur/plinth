@@ -1556,12 +1556,16 @@ impl TriSetup {
             std::mem::swap(&mut f1, &mut f2);
             area2 = -area2;
         }
-        let _ = area2;
+        debug_assert!(area2 > 0);
+        // Pixel center (px + 0.5, py + 0.5) in 1/16-px fixed point.
+        let half = 1i64 << (SUBPIXEL_BITS - 1);
+        let scale = 1i64 << SUBPIXEL_BITS;
 
-        let bb_min_x = (x0.min(x1).min(x2) + (1 << SUBPIXEL_BITS) - 1) >> SUBPIXEL_BITS;
-        let bb_max_x = (x0.max(x1).max(x2) - 1) >> SUBPIXEL_BITS;
-        let bb_min_y = (y0.min(y1).min(y2) + (1 << SUBPIXEL_BITS) - 1) >> SUBPIXEL_BITS;
-        let bb_max_y = (y0.max(y1).max(y2) - 1) >> SUBPIXEL_BITS;
+        // Pixel k has center k + 0.5 in [min, max] iff k >= ceil(min - 0.5) and k <= floor(max - 0.5).
+        let bb_min_x = (x0.min(x1).min(x2) + half - 1) >> SUBPIXEL_BITS;
+        let bb_max_x = (x0.max(x1).max(x2) - half) >> SUBPIXEL_BITS;
+        let bb_min_y = (y0.min(y1).min(y2) + half - 1) >> SUBPIXEL_BITS;
+        let bb_max_y = (y0.max(y1).max(y2) - half) >> SUBPIXEL_BITS;
 
         let min_x = bb_min_x.max(0) as i32;
         let min_y = bb_min_y.max(0) as i32;
@@ -1570,10 +1574,6 @@ impl TriSetup {
         if min_x > max_x || min_y > max_y {
             return None;
         }
-
-        // Edge (v1 -> v2), (v2 -> v0), (v0 -> v1) evaluated at pixel center (x + 0.5, y + 0.5)
-        let half = (1i64 << (SUBPIXEL_BITS - 1)) as i64;
-        let scale = 1i64 << SUBPIXEL_BITS;
 
         let make_edge = |ax: i64, ay: i64, bx: i64, by: i64| -> (i64, i64, i64, bool) {
             let dx = bx - ax;
@@ -1885,20 +1885,9 @@ unsafe fn rasterize_microtile_avx2(
     let b0_v = _mm256_set1_epi64x(setup.b0);
     let b1_v = _mm256_set1_epi64x(setup.b1);
     let b2_v = _mm256_set1_epi64x(setup.b2);
-    let lane_offs = _mm256_setr_epi64x(0, 1, 2, 3);
-
-    let mut e0_start = _mm256_add_epi64(
-        _mm256_set1_epi64x(e0_00),
-        _mm256_mullo_epi64_avx2_compat(a0_v, lane_offs),
-    );
-    let mut e1_start = _mm256_add_epi64(
-        _mm256_set1_epi64x(e1_00),
-        _mm256_mullo_epi64_avx2_compat(a1_v, lane_offs),
-    );
-    let mut e2_start = _mm256_add_epi64(
-        _mm256_set1_epi64x(e2_00),
-        _mm256_mullo_epi64_avx2_compat(a2_v, lane_offs),
-    );
+    let mut e0_start = _mm256_add_epi64(_mm256_set1_epi64x(e0_00), _mm256_mul_0123_epi64(a0_v));
+    let mut e1_start = _mm256_add_epi64(_mm256_set1_epi64x(e1_00), _mm256_mul_0123_epi64(a1_v));
+    let mut e2_start = _mm256_add_epi64(_mm256_set1_epi64x(e2_00), _mm256_mul_0123_epi64(a2_v));
     let valid_mask = if valid_count < 8 {
         (1u32 << valid_count) - 1
     } else {
@@ -1958,9 +1947,8 @@ unsafe fn rasterize_microtile_avx2(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn _mm256_mullo_epi64_avx2_compat(
+unsafe fn _mm256_mul_0123_epi64(
     a: std::arch::x86_64::__m256i,
-    _offs: std::arch::x86_64::__m256i,
 ) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::*;
     let v = _mm256_extract_epi64(a, 0);
@@ -2346,5 +2334,105 @@ mod tests {
         let mut fb_fresh_sky = VisFramebuffer::new(w, h);
         fb_fresh_sky.render_scene(&[], RenderMode::LitPbr, sun, sky_top, sky_horizon);
         assert_eq!(fb.rgb, fb_fresh_sky.rgb, "stale pixel ghosting detected on sky-only unmask");
+    }
+
+    #[test]
+    fn watertight_360_deg_two_triangle_quad_scalar_and_avx2() {
+        let w = 96usize;
+        let h = 96usize;
+        let cx = 48.23f32;
+        let cy = 48.17f32;
+        let half_w = 24.3f32;
+        let half_h = 18.7f32;
+
+        let mut fb_avx = VisFramebuffer::new_vis_only(w, h);
+        let mut fb_sca = VisFramebuffer::new_vis_only(w, h);
+
+        for deg in 0..360 {
+            let rad = (deg as f32).to_radians();
+            let (s, c) = rad.sin_cos();
+            let rot = |lx: f32, ly: f32| -> [f32; 4] {
+                [cx + lx * c - ly * s, cy + lx * s + ly * c, 0.5, 1.0]
+            };
+            let v0 = rot(-half_w, -half_h);
+            let v1 = rot(half_w, -half_h);
+            let v2 = rot(half_w, half_h);
+            let v3 = rot(-half_w, half_h);
+
+            let t0 = VisTri::from_screen(1, 0, [v0, v1, v2], [[0.0, 0.0, 1.0]; 3], [[0.8; 3]; 3], 0.0, 0.5);
+            let t1 = VisTri::from_screen(1, 1, [v0, v2, v3], [[0.0, 0.0, 1.0]; 3], [[0.8; 3]; 3], 0.0, 0.5);
+
+            // Rasterize each triangle independently to detect both cracks AND double-writes.
+            let mut single0 = VisFramebuffer::new_vis_only(w, h);
+            let mut single1 = VisFramebuffer::new_vis_only(w, h);
+            single0.rasterize_visbuffer(&[t0]);
+            single1.rasterize_visbuffer(&[t1]);
+
+            for idx in 0..(w * h) {
+                let h0 = single0.vis_id[idx] != 0;
+                let h1 = single1.vis_id[idx] != 0;
+                assert!(
+                    !(h0 && h1),
+                    "double-write along shared diagonal at deg={deg}, px=({}, {})",
+                    idx % w,
+                    idx / w
+                );
+            }
+
+            // Combined quad must match scalar bit-for-bit and have zero interior cracks.
+            fb_avx.clear_vis_depth();
+            fb_sca.clear_vis_depth();
+            fb_avx.rasterize_visbuffer(&[t0, t1]);
+            fb_sca.rasterize_visbuffer_scalar(&[t0, t1]);
+            assert_eq!(fb_avx.vis_id, fb_sca.vis_id, "AVX2 vs scalar mismatch at deg={deg}");
+
+            // Every pixel strictly inside the rotated quad (inset by 1.25 px) must be covered.
+            let mut interior_checked = 0usize;
+            for py in 0..h {
+                for px in 0..w {
+                    let dx = (px as f32 + 0.5) - cx;
+                    let dy = (py as f32 + 0.5) - cy;
+                    let lx = dx * c + dy * s;
+                    let ly = -dx * s + dy * c;
+                    if lx.abs() <= half_w - 1.25 && ly.abs() <= half_h - 1.25 {
+                        interior_checked += 1;
+                        assert_ne!(
+                            fb_avx.vis_id[py * w + px],
+                            0,
+                            "hairline crack at deg={deg}, px=({px}, {py})"
+                        );
+                    }
+                }
+            }
+            assert!(interior_checked > 1000);
+        }
+    }
+
+    #[test]
+    fn four_k_fullscreen_i64_edge_no_overflow() {
+        let w = 3840usize;
+        let h = 2160usize;
+        let t0 = VisTri::from_screen(
+            1,
+            0,
+            [[0.0, 0.0, 0.5, 1.0], [3840.0, 0.0, 0.5, 1.0], [3840.0, 2160.0, 0.5, 1.0]],
+            [[0.0, 0.0, 1.0]; 3],
+            [[0.8; 3]; 3],
+            0.0,
+            0.5,
+        );
+        let t1 = VisTri::from_screen(
+            1,
+            1,
+            [[0.0, 0.0, 0.5, 1.0], [3840.0, 2160.0, 0.5, 1.0], [0.0, 2160.0, 0.5, 1.0]],
+            [[0.0, 0.0, 1.0]; 3],
+            [[0.8; 3]; 3],
+            0.0,
+            0.5,
+        );
+        let mut fb = VisFramebuffer::new_vis_only(w, h);
+        fb.rasterize_visbuffer(&[t0, t1]);
+        let covered = fb.vis_id.iter().filter(|&&v| v != 0).count();
+        assert_eq!(covered, w * h, "4K fullscreen quad must cover 100% of 8,294,400 pixels with zero overflow/cracks");
     }
 }
