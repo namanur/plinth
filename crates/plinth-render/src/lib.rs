@@ -4,6 +4,10 @@
 pub mod revz_ibl;
 pub mod visbuf_avx2;
 
+pub use visbuf_avx2::{
+    count_occluded_tiles, is_tile_occluded, OpaqueTileMask, RenderMode, VisFramebuffer, VisTri,
+};
+
 use plinth_core::{Scene, Vec3};
 
 const NEAR: f32 = 0.15;
