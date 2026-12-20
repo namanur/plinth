@@ -9,11 +9,16 @@ pub use plinth_arch;
 pub use plinth_botany;
 pub use plinth_cam;
 pub use plinth_core;
+pub use plinth_core::primitives::{annulus, capsule, cylinder_grounded, sphere, sweep_tube_bishop, torus};
+pub use plinth_core::scene_spec::{
+    load_scene_spec, ParsedSceneSpec, SceneDiagnostic, SceneGroup, WorldBbox,
+};
 pub use plinth_lint;
 pub use plinth_render;
 pub use plinth_render::visbuf_avx2::{
-    clip_and_project_tri, clip_and_project_tri_into, count_occluded_tiles, is_tile_occluded, OpaqueTileMask, RenderMode,
-    VisFramebuffer, VisTri,
+    aces_tonemap, clip_and_project_tri, clip_and_project_tri_into, count_occluded_tiles,
+    is_tile_occluded, BillboardParticle, CameraProj, ForwardBlend, ForwardTri, OpaqueTileMask,
+    RenderMode, SceneLighting, ScreenPoint, VisFramebuffer, VisTri,
 };
 pub use plinth_strokes;
 

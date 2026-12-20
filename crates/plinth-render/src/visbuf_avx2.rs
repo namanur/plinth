@@ -99,6 +99,8 @@ pub struct VisTri {
     pub metallic: f32,
     /// PBR roughness factor `[0.0, 1.0]`.
     pub roughness: f32,
+    /// Linear RGB emissive radiance added in lit resolve.
+    pub emissive: [f32; 3],
 }
 
 impl VisTri {
@@ -121,6 +123,136 @@ impl VisTri {
             albedo,
             metallic,
             roughness,
+            emissive: [0.0; 3],
+        }
+    }
+
+    /// Sets uniform linear RGB emissive radiance on this triangle.
+    #[inline]
+    pub fn with_emissive(mut self, e: [f32; 3]) -> Self {
+        self.emissive = e;
+        self
+    }
+}
+
+/// Narkowicz ACES filmic tonemapping curve (maps linear HDR `[0, inf)` to `[0, 1]`).
+#[inline]
+pub fn aces_tonemap(x: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
+}
+
+/// Two-light studio/lab lighting rig with Fresnel rim and exposure control for lit ACES resolve.
+#[derive(Debug, Copy, Clone)]
+pub struct SceneLighting {
+    pub key_dir: [f32; 3],
+    pub key_color: [f32; 3],
+    pub fill_dir: [f32; 3],
+    pub fill_color: [f32; 3],
+    pub ambient_color: [f32; 3],
+    pub rim_color: [f32; 3],
+    pub rim_power: f32,
+    pub rim_strength: f32,
+    pub exposure: f32,
+}
+
+impl SceneLighting {
+    /// Deep navy scientific-lab lighting rig with warm-white key, cyan fill, and cool rim.
+    pub const fn deep_navy_lab() -> Self {
+        Self {
+            key_dir: [0.55, 0.72, 0.42],
+            key_color: [1.35, 1.28, 1.18],
+            fill_dir: [-0.65, 0.25, 0.72],
+            fill_color: [0.32, 0.52, 0.85],
+            ambient_color: [0.06, 0.09, 0.16],
+            rim_color: [0.38, 0.72, 1.0],
+            rim_power: 3.0,
+            rim_strength: 0.42,
+            exposure: 1.05,
+        }
+    }
+}
+
+/// Depth-tested camera-facing billboard particle rendered in the forward pass.
+#[derive(Debug, Copy, Clone)]
+pub struct BillboardParticle {
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub rgba: [f32; 4],
+    pub glow: f32,
+}
+
+/// Blending mode for translucent or emissive forward triangles.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ForwardBlend {
+    Alpha,
+    Additive,
+}
+
+/// Forward-pass triangle rendered after the opaque visibility buffer pass.
+#[derive(Debug, Copy, Clone)]
+pub struct ForwardTri {
+    pub tri: VisTri,
+    pub opacity: f32,
+    pub blend: ForwardBlend,
+}
+
+/// Result of projecting a world-space point into screen coordinates.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct ScreenPoint {
+    pub x: f32,
+    pub y: f32,
+    pub z_rev: f32,
+    pub view_z: f32,
+    pub visible: bool,
+}
+
+/// Column-major view-projection camera helper for screen-space projection and forward billboards.
+#[derive(Debug, Copy, Clone)]
+pub struct CameraProj {
+    pub vp: [f32; 16],
+    pub near_w: f32,
+    pub focal_px: f32,
+}
+
+impl CameraProj {
+    /// Projects a world-space point `[x, y, z]` into screen pixel coordinates with Reversed-Z depth.
+    pub fn project_to_screen(&self, world: [f32; 3], width: usize, height: usize) -> ScreenPoint {
+        let m = &self.vp;
+        let cx = m[0] * world[0] + m[4] * world[1] + m[8] * world[2] + m[12];
+        let cy = m[1] * world[0] + m[5] * world[1] + m[9] * world[2] + m[13];
+        let cz = m[2] * world[0] + m[6] * world[1] + m[10] * world[2] + m[14];
+        let cw = m[3] * world[0] + m[7] * world[1] + m[11] * world[2] + m[15];
+        let min_w = self.near_w.max(1e-5);
+        if !cw.is_finite() || cw < min_w {
+            return ScreenPoint {
+                x: 0.0,
+                y: 0.0,
+                z_rev: 0.0,
+                view_z: cw,
+                visible: false,
+            };
+        }
+        let inv_w = 1.0 / cw;
+        let ndc_x = cx * inv_w;
+        let ndc_y = cy * inv_w;
+        let ndc_z = cz * inv_w;
+        let sx = (ndc_x * 0.5 + 0.5) * (width as f32);
+        let sy = (0.5 - ndc_y * 0.5) * (height as f32);
+        let visible = ndc_z >= 0.0
+            && ndc_z <= 1.0
+            && sx >= 0.0
+            && sx <= width as f32
+            && sy >= 0.0
+            && sy <= height as f32;
+        ScreenPoint {
+            x: sx,
+            y: sy,
+            z_rev: ndc_z.clamp(0.0, 1.0),
+            view_z: cw,
+            visible,
         }
     }
 }
@@ -269,6 +401,7 @@ pub fn clip_and_project_tri_into(
             albedo: [v0.c, v1.c, v2.c],
             metallic,
             roughness,
+            emissive: [0.0; 3],
         });
     }
 }
@@ -747,6 +880,7 @@ impl VisFramebuffer {
             &mut self.rgb,
             3,
             opaque_tile_mask,
+            None,
         );
     }
 
@@ -805,7 +939,206 @@ impl VisFramebuffer {
             out_rgba,
             4,
             opaque_tile_mask,
+            None,
         );
+    }
+
+    /// Full frame visibility-buffer render with 2-light Blinn-Phong + Fresnel rim + emissive + ACES tonemap.
+    pub fn render_scene_rgba8_lit(
+        &mut self,
+        scene_tris: &[VisTri],
+        mode: RenderMode,
+        lighting: &SceneLighting,
+        sky_top: [f32; 3],
+        sky_horizon: [f32; 3],
+        out_rgba: &mut [u8],
+    ) {
+        self.clear_vis_depth();
+        self.rasterize_visbuffer_masked(scene_tris, None);
+        let w = self.width;
+        let h = self.height;
+        if w == 0 || h == 0 {
+            return;
+        }
+        assert!(out_rgba.len() >= w * h * 4);
+        resolve_visbuffer_bands(
+            w,
+            h,
+            &self.vis_id,
+            &self.tile_gen,
+            self.frame_gen,
+            self.bins_x,
+            scene_tris,
+            mode,
+            lighting.key_dir,
+            sky_top,
+            sky_horizon,
+            out_rgba,
+            4,
+            None,
+            Some(lighting),
+        );
+    }
+
+    /// Projects a world-space point into this framebuffer's pixel coordinates.
+    #[inline]
+    pub fn project_to_screen(&self, cam: &CameraProj, world: [f32; 3]) -> ScreenPoint {
+        cam.project_to_screen(world, self.width, self.height)
+    }
+
+    /// Depth-tested forward pass over `self.depth` (Reversed-Z, `tile_gen`-gated) for translucent /
+    /// additive triangles and glowing billboard particles.
+    pub fn render_forward_rgba8(
+        &self,
+        forward_tris: &[ForwardTri],
+        particles: &[BillboardParticle],
+        cam: &CameraProj,
+        out_rgba: &mut [u8],
+    ) {
+        let w = self.width;
+        let h = self.height;
+        if w == 0 || h == 0 {
+            return;
+        }
+        assert!(out_rgba.len() >= w * h * 4);
+
+        let depth_at = |x: usize, y: usize| -> f32 {
+            let b_idx = (y / COARSE_TILE_SIZE) * self.bins_x + (x / COARSE_TILE_SIZE);
+            if self.tile_gen[b_idx] == self.frame_gen {
+                self.depth[y * w + x]
+            } else {
+                0.0
+            }
+        };
+
+        // 1. Forward translucent / additive triangles
+        for ft in forward_tris {
+            let opacity = ft.opacity.clamp(0.0, 1.0);
+            if opacity <= 0.0 {
+                continue;
+            }
+            let Some(setup) = TriSetup::from_tri(&ft.tri, w, h) else {
+                continue;
+            };
+            let rx0 = (setup.min_x as usize).min(w);
+            let ry0 = (setup.min_y as usize).min(h);
+            let rx1 = ((setup.max_x as usize) + 1).min(w);
+            let ry1 = ((setup.max_y as usize) + 1).min(h);
+            let avg_c = [
+                ((ft.tri.albedo[0][0] + ft.tri.albedo[1][0] + ft.tri.albedo[2][0]) / 3.0
+                    + ft.tri.emissive[0])
+                    .clamp(0.0, 1.0),
+                ((ft.tri.albedo[0][1] + ft.tri.albedo[1][1] + ft.tri.albedo[2][1]) / 3.0
+                    + ft.tri.emissive[1])
+                    .clamp(0.0, 1.0),
+                ((ft.tri.albedo[0][2] + ft.tri.albedo[1][2] + ft.tri.albedo[2][2]) / 3.0
+                    + ft.tri.emissive[2])
+                    .clamp(0.0, 1.0),
+            ];
+            for y in ry0..ry1 {
+                let mut e0 = setup.edge0_at(rx0 as i64, y as i64);
+                let mut e1 = setup.edge1_at(rx0 as i64, y as i64);
+                let mut e2 = setup.edge2_at(rx0 as i64, y as i64);
+                for x in rx0..rx1 {
+                    if (e0 | e1 | e2) >= 0 {
+                        let z = setup.eval_depth_scalar(x as f32 + 0.5, y as f32 + 0.5);
+                        if z >= depth_at(x, y) {
+                            let o = (y * w + x) * 4;
+                            match ft.blend {
+                                ForwardBlend::Alpha => {
+                                    let inv = 1.0 - opacity;
+                                    out_rgba[o] = (out_rgba[o] as f32 * inv
+                                        + to_srgb_u8(avg_c[0]) as f32 * opacity)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                    out_rgba[o + 1] = (out_rgba[o + 1] as f32 * inv
+                                        + to_srgb_u8(avg_c[1]) as f32 * opacity)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                    out_rgba[o + 2] = (out_rgba[o + 2] as f32 * inv
+                                        + to_srgb_u8(avg_c[2]) as f32 * opacity)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                }
+                                ForwardBlend::Additive => {
+                                    out_rgba[o] = (out_rgba[o] as f32
+                                        + to_srgb_u8(avg_c[0]) as f32 * opacity)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                    out_rgba[o + 1] = (out_rgba[o + 1] as f32
+                                        + to_srgb_u8(avg_c[1]) as f32 * opacity)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                    out_rgba[o + 2] = (out_rgba[o + 2] as f32
+                                        + to_srgb_u8(avg_c[2]) as f32 * opacity)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                }
+                            }
+                            out_rgba[o + 3] = 255;
+                        }
+                    }
+                    e0 += setup.a0;
+                    e1 += setup.a1;
+                    e2 += setup.a2;
+                }
+            }
+        }
+
+        // 2. Depth-tested billboard particles
+        for p in particles {
+            let sp = cam.project_to_screen(p.pos, w, h);
+            if !sp.visible || p.radius <= 0.0 || sp.view_z <= 1e-5 {
+                continue;
+            }
+            let r_px = (p.radius * cam.focal_px / sp.view_z).clamp(1.0, 256.0);
+            let glow_r = r_px * (1.0 + p.glow.max(0.0) * 1.5);
+            let x0 = (sp.x - glow_r).floor().max(0.0) as usize;
+            let y0 = (sp.y - glow_r).floor().max(0.0) as usize;
+            let x1 = ((sp.x + glow_r).ceil() as usize).min(w);
+            let y1 = ((sp.y + glow_r).ceil() as usize).min(h);
+            let pr = to_srgb_u8(p.rgba[0]) as f32;
+            let pg = to_srgb_u8(p.rgba[1]) as f32;
+            let pb = to_srgb_u8(p.rgba[2]) as f32;
+            let pa = p.rgba[3].clamp(0.0, 1.0);
+            let glow = p.glow.max(0.0);
+
+            for y in y0..y1 {
+                let dy = (y as f32 + 0.5) - sp.y;
+                for x in x0..x1 {
+                    let dx = (x as f32 + 0.5) - sp.x;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist > glow_r {
+                        continue;
+                    }
+                    if sp.z_rev < depth_at(x, y) {
+                        continue;
+                    }
+                    let core = if dist <= r_px {
+                        (1.0 - (dist / r_px).powi(2)).clamp(0.0, 1.0) * pa
+                    } else {
+                        0.0
+                    };
+                    let halo = if glow > 0.0 {
+                        (1.0 - dist / glow_r).powi(2) * glow * pa * 0.65
+                    } else {
+                        0.0
+                    };
+                    let o = (y * w + x) * 4;
+                    let inv = 1.0 - core;
+                    out_rgba[o] = (out_rgba[o] as f32 * inv + pr * (core + halo))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    out_rgba[o + 1] = (out_rgba[o + 1] as f32 * inv + pg * (core + halo))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    out_rgba[o + 2] = (out_rgba[o + 2] as f32 * inv + pb * (core + halo))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    out_rgba[o + 3] = 255;
+                }
+            }
+        }
     }
 
     /// Full frame visibility-buffer render (clear -> rasterize -> deferred resolve to `self.rgb`).
@@ -1128,6 +1461,59 @@ unsafe fn find_run_end_u32_avx2(row: &[u32], mut x: usize, end: usize, val: u32)
     x
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn shade_lit_pbr_aces(
+    n: [f32; 3],
+    albedo: [f32; 3],
+    metallic: f32,
+    spec_pow: f32,
+    emissive: [f32; 3],
+    l: &SceneLighting,
+    kd: [f32; 3],
+    fd: [f32; 3],
+    kh: [f32; 3],
+    fh: [f32; 3],
+) -> [f32; 3] {
+    let diff_scale = 1.0 - metallic;
+    let spec_scale = 0.04 + 0.96 * metallic;
+    let k_ndotl = dot3(n, kd).max(0.0);
+    let k_ndoth = dot3(n, kh).max(0.0);
+    let k_spec = if k_ndoth > 0.0 {
+        k_ndoth.powf(spec_pow) * spec_scale
+    } else {
+        0.0
+    };
+    let f_ndotl = dot3(n, fd).max(0.0);
+    let f_ndoth = dot3(n, fh).max(0.0);
+    let f_spec = if f_ndoth > 0.0 {
+        f_ndoth.powf(spec_pow) * spec_scale * 0.5
+    } else {
+        0.0
+    };
+    let rim = (1.0 - n[2].abs()).clamp(0.0, 1.0).powf(l.rim_power) * l.rim_strength;
+    let exp = l.exposure;
+    let r = (albedo[0] * (l.ambient_color[0] + l.key_color[0] * k_ndotl * diff_scale + l.fill_color[0] * f_ndotl * diff_scale)
+        + l.key_color[0] * k_spec
+        + l.fill_color[0] * f_spec
+        + l.rim_color[0] * rim
+        + emissive[0])
+        * exp;
+    let g = (albedo[1] * (l.ambient_color[1] + l.key_color[1] * k_ndotl * diff_scale + l.fill_color[1] * f_ndotl * diff_scale)
+        + l.key_color[1] * k_spec
+        + l.fill_color[1] * f_spec
+        + l.rim_color[1] * rim
+        + emissive[1])
+        * exp;
+    let b = (albedo[2] * (l.ambient_color[2] + l.key_color[2] * k_ndotl * diff_scale + l.fill_color[2] * f_ndotl * diff_scale)
+        + l.key_color[2] * k_spec
+        + l.fill_color[2] * f_spec
+        + l.rim_color[2] * rim
+        + emissive[2])
+        * exp;
+    [aces_tonemap(r), aces_tonemap(g), aces_tonemap(b)]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_visbuffer_bands(
     w: usize,
@@ -1144,10 +1530,18 @@ fn resolve_visbuffer_bands(
     out_buf: &mut [u8],
     bpp: usize,
     opaque_tile_mask: Option<&OpaqueTileMask>,
+    lighting: Option<&SceneLighting>,
 ) {
     let sun = normalize3(sun_dir);
     let view = [0.0f32, 0.0, 1.0];
     let half_v = normalize3([sun[0] + view[0], sun[1] + view[1], sun[2] + view[2]]);
+    let lit_vecs = lighting.map(|l| {
+        let kd = normalize3(l.key_dir);
+        let fd = normalize3(l.fill_dir);
+        let kh = normalize3([kd[0] + view[0], kd[1] + view[1], kd[2] + view[2]]);
+        let fh = normalize3([fd[0] + view[0], fd[1] + view[1], fd[2] + view[2]]);
+        (l, kd, fd, kh, fh)
+    });
     let fh = h.max(1) as f32;
     let lut = srgb_lut();
     let bins_y = tile_gen.len() / bins_x.max(1);
@@ -1299,23 +1693,46 @@ fn resolve_visbuffer_bands(
                                 if let Some(m) = last_meta {
                                     if m.uniform && mode != RenderMode::CadWireframe {
                                         let c = match mode {
-                                            RenderMode::LitPbr => [
-                                                to_srgb_u8_lut(
-                                                    sky_rgb[0] * m.u_amb_mul[0]
-                                                        + m.u_amb_add_spec[0],
-                                                    lut,
-                                                ),
-                                                to_srgb_u8_lut(
-                                                    sky_rgb[1] * m.u_amb_mul[1]
-                                                        + m.u_amb_add_spec[1],
-                                                    lut,
-                                                ),
-                                                to_srgb_u8_lut(
-                                                    sky_rgb[2] * m.u_amb_mul[2]
-                                                        + m.u_amb_add_spec[2],
-                                                    lut,
-                                                ),
-                                            ],
+                                            RenderMode::LitPbr => {
+                                                if let Some((l, kd, fd, kh, fh)) = lit_vecs {
+                                                    let n = normalize3(m.tri.normals[0]);
+                                                    let rgb = shade_lit_pbr_aces(
+                                                        n,
+                                                        m.tri.albedo[0],
+                                                        m.tri.metallic,
+                                                        m.spec_pow,
+                                                        m.tri.emissive,
+                                                        l,
+                                                        kd,
+                                                        fd,
+                                                        kh,
+                                                        fh,
+                                                    );
+                                                    [
+                                                        to_srgb_u8_lut(rgb[0], lut),
+                                                        to_srgb_u8_lut(rgb[1], lut),
+                                                        to_srgb_u8_lut(rgb[2], lut),
+                                                    ]
+                                                } else {
+                                                    [
+                                                        to_srgb_u8_lut(
+                                                            sky_rgb[0] * m.u_amb_mul[0]
+                                                                + m.u_amb_add_spec[0],
+                                                            lut,
+                                                        ),
+                                                        to_srgb_u8_lut(
+                                                            sky_rgb[1] * m.u_amb_mul[1]
+                                                                + m.u_amb_add_spec[1],
+                                                            lut,
+                                                        ),
+                                                        to_srgb_u8_lut(
+                                                            sky_rgb[2] * m.u_amb_mul[2]
+                                                                + m.u_amb_add_spec[2],
+                                                            lut,
+                                                        ),
+                                                    ]
+                                                }
+                                            }
                                             RenderMode::ClayDirector => m.u_flat_rgb,
                                             _ => unreachable!(),
                                         };
@@ -1365,19 +1782,34 @@ fn resolve_visbuffer_bands(
                                 let base_albedo = interp3(m.tri.albedo, l0, l1, l2);
                                 let color = match mode {
                                     RenderMode::LitPbr => {
-                                        let ndotl = dot3(n, sun).max(0.0);
-                                        let ndoth = dot3(n, half_v).max(0.0);
-                                        let spec = if ndoth > 0.0 {
-                                            ndoth.powf(m.spec_pow) * spec_scale
+                                        if let Some((l, kd, fd, kh, fh)) = lit_vecs {
+                                            shade_lit_pbr_aces(
+                                                n,
+                                                base_albedo,
+                                                m.tri.metallic,
+                                                m.spec_pow,
+                                                m.tri.emissive,
+                                                l,
+                                                kd,
+                                                fd,
+                                                kh,
+                                                fh,
+                                            )
                                         } else {
-                                            0.0
-                                        };
-                                        let diff = diff_scale * ndotl;
-                                        [
-                                            base_albedo[0] * (ambient[0] + diff) + spec,
-                                            base_albedo[1] * (ambient[1] + diff) + spec,
-                                            base_albedo[2] * (ambient[2] + diff) + spec,
-                                        ]
+                                            let ndotl = dot3(n, sun).max(0.0);
+                                            let ndoth = dot3(n, half_v).max(0.0);
+                                            let spec = if ndoth > 0.0 {
+                                                ndoth.powf(m.spec_pow) * spec_scale
+                                            } else {
+                                                0.0
+                                            };
+                                            let diff = diff_scale * ndotl;
+                                            [
+                                                base_albedo[0] * (ambient[0] + diff) + spec,
+                                                base_albedo[1] * (ambient[1] + diff) + spec,
+                                                base_albedo[2] * (ambient[2] + diff) + spec,
+                                            ]
+                                        }
                                     }
                                     RenderMode::ClayDirector => {
                                         let clay = [0.78f32, 0.74, 0.69];
@@ -2799,11 +3231,135 @@ mod tests {
                 albedo: [[0.2 + draw_id as f32 * 0.2, 0.5, 0.8]; 3],
                 roughness: 0.5,
                 metallic: 0.0,
+                emissive: [0.0; 3],
             });
         }
         fb.rasterize_visbuffer(&tris);
         fb.resolve_visbuffer(&tris, RenderMode::LitPbr, [0.4, 0.8, 0.4], [0.1, 0.2, 0.4], [0.5, 0.6, 0.7]);
         let lit_pixels = fb.rgb().chunks_exact(3).filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0).count();
         assert!(lit_pixels > 400, "expected all 4 multi-draw_id parts to resolve, got {lit_pixels}");
+    }
+
+    #[test]
+    fn test_project_to_screen_identity_vp() {
+        let cam = CameraProj {
+            vp: [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+            near_w: 0.1,
+            focal_px: 100.0,
+        };
+        let sp = cam.project_to_screen([0.0, 0.0, 0.5], 200, 100);
+        assert!(sp.visible);
+        assert!((sp.x - 100.0).abs() < 1e-4);
+        assert!((sp.y - 50.0).abs() < 1e-4);
+        assert!((sp.z_rev - 0.5).abs() < 1e-4);
+        assert!((sp.view_z - 1.0).abs() < 1e-4);
+
+        let behind = cam.project_to_screen([0.0, 0.0, 2.0], 200, 100);
+        assert!(!behind.visible);
+    }
+
+    #[test]
+    fn test_render_scene_rgba8_lit_emissive_and_aces() {
+        let w = 64;
+        let h = 64;
+        let lighting = SceneLighting::deep_navy_lab();
+        let tri = VisTri::from_screen(
+            0,
+            0,
+            [
+                [10.0, 10.0, 0.5, 1.0],
+                [54.0, 10.0, 0.5, 1.0],
+                [32.0, 54.0, 0.5, 1.0],
+            ],
+            [[0.0, 0.0, 1.0]; 3],
+            [[0.2, 0.3, 0.4]; 3],
+            0.2,
+            0.3,
+        );
+        let tri_em = tri.with_emissive([0.0, 0.8, 1.2]);
+
+        let mut fb = VisFramebuffer::new_vis_only(w, h);
+        let mut out_base = vec![0u8; w * h * 4];
+        let mut out_em = vec![0u8; w * h * 4];
+        fb.render_scene_rgba8_lit(&[tri], RenderMode::LitPbr, &lighting, [0.02, 0.04, 0.1], [0.04, 0.07, 0.14], &mut out_base);
+        fb.render_scene_rgba8_lit(&[tri_em], RenderMode::LitPbr, &lighting, [0.02, 0.04, 0.1], [0.04, 0.07, 0.14], &mut out_em);
+
+        let idx = (25 * w + 32) * 4;
+        assert!(out_em[idx + 2] > out_base[idx + 2], "emissive triangle must be brighter in blue channel");
+        assert!(aces_tonemap(10.0) <= 1.0 && aces_tonemap(0.0) == 0.0);
+    }
+
+    #[test]
+    fn test_render_forward_rgba8_depth_tests_particles() {
+        let w = 64;
+        let h = 64;
+        let cam = CameraProj {
+            vp: [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+            near_w: 0.1,
+            focal_px: 8.0,
+        };
+        // Opaque occluder quad at Reversed-Z = 0.6 covering center pixel (32, 32)
+        let occ = VisTri::from_screen(
+            0,
+            0,
+            [
+                [10.0, 10.0, 0.6, 1.0],
+                [54.0, 10.0, 0.6, 1.0],
+                [54.0, 54.0, 0.6, 1.0],
+            ],
+            [[0.0, 0.0, 1.0]; 3],
+            [[0.1, 0.1, 0.1]; 3],
+            0.0,
+            0.8,
+        );
+        let occ2 = VisTri::from_screen(
+            0,
+            1,
+            [
+                [10.0, 10.0, 0.6, 1.0],
+                [54.0, 54.0, 0.6, 1.0],
+                [10.0, 54.0, 0.6, 1.0],
+            ],
+            [[0.0, 0.0, 1.0]; 3],
+            [[0.1, 0.1, 0.1]; 3],
+            0.0,
+            0.8,
+        );
+        let mut fb = VisFramebuffer::new_vis_only(w, h);
+        let mut base = vec![0u8; w * h * 4];
+        let lighting = SceneLighting::deep_navy_lab();
+        fb.render_scene_rgba8_lit(&[occ, occ2], RenderMode::LitPbr, &lighting, [0.0; 3], [0.0; 3], &mut base);
+        let before = base.clone();
+
+        // Occluded particle (z_rev = 0.3 < 0.6) -> must NOT alter center pixel
+        let hidden = BillboardParticle {
+            pos: [0.0, 0.0, 0.3],
+            radius: 0.5,
+            rgba: [1.0, 0.2, 0.2, 1.0],
+            glow: 0.5,
+        };
+        fb.render_forward_rgba8(&[], &[hidden], &cam, &mut base);
+        let center_idx = (32 * w + 32) * 4;
+        assert_eq!(&base[center_idx..center_idx + 4], &before[center_idx..center_idx + 4]);
+
+        // Visible particle (z_rev = 0.8 > 0.6) -> MUST brighten center pixel
+        let visible = BillboardParticle {
+            pos: [0.0, 0.0, 0.8],
+            radius: 0.5,
+            rgba: [0.2, 1.0, 0.4, 1.0],
+            glow: 0.8,
+        };
+        fb.render_forward_rgba8(&[], &[visible], &cam, &mut base);
+        assert!(base[center_idx + 1] > before[center_idx + 1]);
     }
 }
