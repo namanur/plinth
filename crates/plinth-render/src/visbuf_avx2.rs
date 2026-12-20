@@ -278,29 +278,60 @@ pub fn clip_and_project_tri_into(
 /// Uses an L1D-resident coarse-tile generation counter (`tile_gen` / `frame_gen`) so
 /// `clear_vis_depth()` runs in O(1) without zeroing the full 4K `vis_id` + `depth` buffers.
 /// Untouched tiles are never faulted, cleared, or read during resolve.
+/// Hard 8 GiB memory ceiling for framebuffer and binning allocations (TigerStyle).
+pub const MAX_FB_BYTES: usize = 8 * 1024 * 1024 * 1024;
+
 pub struct VisFramebuffer {
-    pub width: usize,
-    pub height: usize,
-    pub vis_id: Vec<u32>,
-    pub depth: Vec<f32>,
-    pub rgb: Vec<u8>,
-    pub bins_x: usize,
-    pub bins_y: usize,
-    pub tile_gen: Vec<u32>,
-    pub frame_gen: u32,
+    width: usize,
+    height: usize,
+    vis_id: Vec<u32>,
+    depth: Vec<f32>,
+    rgb: Vec<u8>,
+    bins_x: usize,
+    bins_y: usize,
+    tile_gen: Vec<u32>,
+    frame_gen: u32,
 }
 
 impl VisFramebuffer {
-    pub fn new(width: usize, height: usize) -> Self {
+    #[inline]
+    pub fn width(&self) -> usize { self.width }
+    #[inline]
+    pub fn height(&self) -> usize { self.height }
+    #[inline]
+    pub fn vis_id(&self) -> &[u32] { &self.vis_id }
+    #[inline]
+    pub fn depth(&self) -> &[f32] { &self.depth }
+    #[inline]
+    pub fn rgb(&self) -> &[u8] { &self.rgb }
+
+    fn checked_dims(width: usize, height: usize, bytes_per_pixel: usize) -> (usize, usize, usize) {
         let count = width.checked_mul(height).expect("framebuffer size overflow");
-        let bins_x = (width + COARSE_TILE_SIZE - 1) / COARSE_TILE_SIZE;
-        let bins_y = (height + COARSE_TILE_SIZE - 1) / COARSE_TILE_SIZE;
+        let bins_x = width.div_ceil(COARSE_TILE_SIZE);
+        let bins_y = height.div_ceil(COARSE_TILE_SIZE);
+        let tile_bytes = bins_x
+            .checked_mul(bins_y)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<u32>()))
+            .expect("tile_gen size overflow");
+        let total_bytes = count
+            .checked_mul(bytes_per_pixel)
+            .and_then(|b| b.checked_add(tile_bytes))
+            .expect("framebuffer byte size overflow");
+        assert!(
+            total_bytes <= MAX_FB_BYTES,
+            "VisFramebuffer allocation ({total_bytes} B) exceeds 8 GiB ceiling"
+        );
+        (count, bins_x, bins_y)
+    }
+
+    pub fn new(width: usize, height: usize) -> Self {
+        let (count, bins_x, bins_y) = Self::checked_dims(width, height, 4 + 4 + 3);
         Self {
             width,
             height,
             vis_id: vec![0u32; count],
             depth: vec![0.0f32; count],
-            rgb: vec![0u8; count.checked_mul(3).expect("rgb size overflow")],
+            rgb: vec![0u8; count * 3],
             bins_x,
             bins_y,
             tile_gen: vec![0u32; bins_x * bins_y],
@@ -310,9 +341,7 @@ impl VisFramebuffer {
 
     /// Allocates only `vis_id` and `depth` (no `rgb` buffer) for direct RGBA8 resolve.
     pub fn new_vis_only(width: usize, height: usize) -> Self {
-        let count = width.checked_mul(height).expect("framebuffer size overflow");
-        let bins_x = (width + COARSE_TILE_SIZE - 1) / COARSE_TILE_SIZE;
-        let bins_y = (height + COARSE_TILE_SIZE - 1) / COARSE_TILE_SIZE;
+        let (count, bins_x, bins_y) = Self::checked_dims(width, height, 4 + 4);
         Self {
             width,
             height,
@@ -495,12 +524,21 @@ impl VisFramebuffer {
         let mut total_refs = 0usize;
         for i in 0..num_bins {
             bin_offsets[i] = total_refs;
-            total_refs += bin_counts[i] as usize;
+            total_refs = total_refs
+                .checked_add(bin_counts[i] as usize)
+                .expect("bin_tris reference count overflow");
         }
         bin_offsets[num_bins] = total_refs;
         if total_refs == 0 {
             return;
         }
+        let bin_bytes = total_refs
+            .checked_mul(std::mem::size_of::<u32>())
+            .expect("bin_tris byte overflow");
+        assert!(
+            bin_bytes <= MAX_FB_BYTES,
+            "bin_tris allocation ({bin_bytes} B) exceeds 8 GiB ceiling"
+        );
 
         let mut bin_cursor = bin_offsets[..num_bins].to_vec();
         let mut bin_tris = vec![0u32; total_refs];
@@ -1123,8 +1161,32 @@ fn resolve_visbuffer_bands(
         .map(|t| TriResolveMeta::from_tri(t, sun, half_v, mode))
         .collect();
 
-    // Fast direct lookup when tri_id matches index in scene_tris (typical case).
+    // O(1) lookup by (draw_id, tri_id) via draw_base prefix table (eliminates O(T) linear scan
+    // on multi-part scenes where each part resets tri_id = 0).
+    let max_draw_id = metas.iter().map(|m| m.tri.draw_id as usize).max().unwrap_or(0);
+    let draw_base: Vec<usize> = if max_draw_id < 65_536 {
+        let mut base = vec![usize::MAX; max_draw_id + 1];
+        for (idx, m) in metas.iter().enumerate() {
+            let d = m.tri.draw_id as usize;
+            if base[d] == usize::MAX {
+                base[d] = idx;
+            }
+        }
+        base
+    } else {
+        Vec::new()
+    };
+
     let find_meta = |draw_id: u32, tri_id: u32| -> Option<&TriResolveMeta<'_>> {
+        if let Some(&base) = draw_base.get(draw_id as usize) {
+            if base != usize::MAX {
+                if let Some(m) = metas.get(base.wrapping_add(tri_id as usize)) {
+                    if m.tri.draw_id == draw_id && m.tri.tri_id == tri_id {
+                        return Some(m);
+                    }
+                }
+            }
+        }
         if let Some(m) = metas.get(tri_id as usize) {
             if m.tri.draw_id == draw_id && m.tri.tri_id == tri_id {
                 return Some(m);
@@ -2711,5 +2773,37 @@ mod tests {
                 "crack along clipped shared edge near ({px},{py})"
             );
         }
+    }
+
+    #[test]
+    fn visfb_rejects_over_8gib() {
+        let res = std::panic::catch_unwind(|| VisFramebuffer::new(32_768, 32_768));
+        assert!(res.is_err(), "32768x32768 (~11 GiB) must be rejected before allocation");
+    }
+
+    #[test]
+    fn find_meta_multi_draw_id_o1_resolves_all_parts() {
+        let mut fb = VisFramebuffer::new(64, 64);
+        let mut tris = Vec::new();
+        for draw_id in 0u32..4 {
+            let x0 = (draw_id as f32) * 14.0 + 2.0;
+            tris.push(VisTri {
+                draw_id,
+                tri_id: 0,
+                pos: [
+                    [x0, 10.0, 0.5, 1.0],
+                    [x0 + 12.0, 10.0, 0.5, 1.0],
+                    [x0 + 6.0, 50.0, 0.5, 1.0],
+                ],
+                normals: [[0.0, 0.0, 1.0]; 3],
+                albedo: [[0.2 + draw_id as f32 * 0.2, 0.5, 0.8]; 3],
+                roughness: 0.5,
+                metallic: 0.0,
+            });
+        }
+        fb.rasterize_visbuffer(&tris);
+        fb.resolve_visbuffer(&tris, RenderMode::LitPbr, [0.4, 0.8, 0.4], [0.1, 0.2, 0.4], [0.5, 0.6, 0.7]);
+        let lit_pixels = fb.rgb().chunks_exact(3).filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0).count();
+        assert!(lit_pixels > 400, "expected all 4 multi-draw_id parts to resolve, got {lit_pixels}");
     }
 }

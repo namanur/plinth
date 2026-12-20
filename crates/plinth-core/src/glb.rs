@@ -9,6 +9,8 @@ const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const GLB_CHUNK_JSON: u32 = 0x4E4F_534A; // "JSON"
 const GLB_CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
 const MAX_JSON_DEPTH: usize = 64;
+const MAX_JSON_ELEMENTS: usize = 4_000_000;
+const MAX_NODE_VISITS: usize = 1_000_000;
 const MAX_PARTS: usize = 65_536;
 const MAX_VERTS: usize = 16_777_216;
 const MAX_TRIS: usize = 16_777_216;
@@ -268,6 +270,7 @@ impl JsonVal {
 struct JsonParser<'a> {
     src: &'a [u8],
     pos: usize,
+    remaining_elements: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -296,6 +299,10 @@ impl<'a> JsonParser<'a> {
         if depth > MAX_JSON_DEPTH {
             return Err("JSON nesting depth exceeded".into());
         }
+        if self.remaining_elements == 0 {
+            return Err("JSON element limit exceeded".into());
+        }
+        self.remaining_elements -= 1;
         self.skip_ws();
         match self.peek().ok_or("JSON unexpected EOF")? {
             b'{' => {
@@ -938,11 +945,16 @@ fn walk_node(
     node_idx: usize,
     parent_world: &[f64; 16],
     depth: usize,
+    visits: &mut usize,
     scene: &mut Scene,
     totals: &mut (usize, usize),
 ) -> Result<(), String> {
     if depth > MAX_JSON_DEPTH {
         return Err("GLB node hierarchy depth exceeded".into());
+    }
+    *visits += 1;
+    if *visits > MAX_NODE_VISITS {
+        return Err("GLB node visit limit exceeded".into());
     }
     let node = root
         .get("nodes")
@@ -958,7 +970,7 @@ fn walk_node(
     if let Some(children) = node.get("children").and_then(JsonVal::as_arr) {
         for ch in children {
             let ci = ch.as_usize().ok_or("invalid child node index")?;
-            walk_node(root, bin, ci, &world, depth + 1, scene, totals)?;
+            walk_node(root, bin, ci, &world, depth + 1, visits, scene, totals)?;
         }
     }
     Ok(())
@@ -1008,6 +1020,7 @@ pub fn read_scene_glb(bytes: &[u8]) -> Result<Scene, String> {
     let mut parser = JsonParser {
         src: json_slice,
         pos: 0,
+        remaining_elements: MAX_JSON_ELEMENTS,
     };
     let root = parser.parse_val(0)?;
     parser.skip_ws();
@@ -1017,6 +1030,7 @@ pub fn read_scene_glb(bytes: &[u8]) -> Result<Scene, String> {
 
     let mut scene = Scene::new();
     let mut totals = (0usize, 0usize);
+    let mut visits = 0usize;
     let id = mat4_identity();
     if let Some(scenes) = root.get("scenes").and_then(JsonVal::as_arr) {
         if !scenes.is_empty() {
@@ -1025,7 +1039,7 @@ pub fn read_scene_glb(bytes: &[u8]) -> Result<Scene, String> {
             if let Some(nodes) = sc.get("nodes").and_then(JsonVal::as_arr) {
                 for n in nodes {
                     let ni = n.as_usize().ok_or("invalid scene node index")?;
-                    walk_node(&root, bin_bytes, ni, &id, 0, &mut scene, &mut totals)?;
+                    walk_node(&root, bin_bytes, ni, &id, 0, &mut visits, &mut scene, &mut totals)?;
                 }
             }
             return Ok(scene);
@@ -1033,7 +1047,7 @@ pub fn read_scene_glb(bytes: &[u8]) -> Result<Scene, String> {
     }
     if let Some(nodes) = root.get("nodes").and_then(JsonVal::as_arr) {
         for ni in 0..nodes.len() {
-            walk_node(&root, bin_bytes, ni, &id, 0, &mut scene, &mut totals)?;
+            walk_node(&root, bin_bytes, ni, &id, 0, &mut visits, &mut scene, &mut totals)?;
         }
     } else if let Some(meshes) = root.get("meshes").and_then(JsonVal::as_arr) {
         for mi in 0..meshes.len() {
@@ -1124,5 +1138,51 @@ mod tests {
         assert_eq!(scene.parts[0].mesh.normals.len(), 3);
         assert!((scene.parts[0].mesh.normals[0].z - 1.0).abs() < 1e-6);
         assert_eq!(scene.parts[0].mesh.colors[0], [1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn glb_rejects_exponential_dag_nodes() {
+        let mut nodes = String::from("[");
+        for i in 0..40 {
+            if i > 0 { nodes.push(','); }
+            if i < 39 {
+                nodes.push_str(&format!(r#"{{"children":[{},{}]}}"#, i + 1, i + 1));
+            } else {
+                nodes.push_str("{}");
+            }
+        }
+        nodes.push(']');
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":{nodes}}}"#
+        );
+        let mut jb = json.into_bytes();
+        while jb.len() % 4 != 0 { jb.push(b' '); }
+        let total = 12 + 8 + jb.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&GLB_CHUNK_JSON.to_le_bytes());
+        glb.extend_from_slice(&jb);
+        let err = match read_scene_glb(&glb) {
+            Err(e) => e,
+            Ok(_) => panic!("expected exponential DAG to be rejected"),
+        };
+        assert!(err.contains("visit limit"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn glb_rejects_excessive_json_elements() {
+        let mut parser = JsonParser {
+            src: b"[0,1,2,3,4,5]",
+            pos: 0,
+            remaining_elements: 4,
+        };
+        let err = match parser.parse_val(0) {
+            Err(e) => e,
+            Ok(_) => panic!("expected excessive JSON elements to be rejected"),
+        };
+        assert!(err.contains("element limit"), "unexpected error: {err}");
     }
 }
