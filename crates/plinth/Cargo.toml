@@ -12,7 +12,5 @@ plinth-strokes = { path = "../plinth-strokes" }
 plinth-lint = { path = "../plinth-lint" }
 plinth-arch = { path = "../plinth-arch" }
 plinth-cam = { path = "../plinth-cam" }
-plinth-vehicle = { path = "../plinth-vehicle" }
-plinth-actor = { path = "../plinth-actor" }
 plinth-render = { path = "../plinth-render" }
 plinth-mcp = { path = "../plinth-mcp" }

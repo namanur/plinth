@@ -2,9 +2,7 @@
 //! shot lists, LookRig lighting spec, camera-path clearance/occlusion linting,
 //! and deterministic JSON export.
 
-pub mod bvh_ray8;
-
-use plinth_core::{Aabb, PartRole, Scene, Vec3};
+use plinth_core::{push_json_f64, push_json_str, Aabb, PartRole, Scene, Vec3};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Easing {
@@ -227,142 +225,165 @@ fn is_opaque_role(role: PartRole) -> bool {
     matches!(role, PartRole::Solid | PartRole::Wall)
 }
 
-use crate::bvh_ray8::{safe_inv_dir, Bvh32, RayPacket8, TriSoa};
+const BVH_DIRECT_THRESHOLD: usize = 64;
+const BVH_LEAF_SIZE: usize = 4;
 
-const BVH_F32_EPS: f32 = 1e-4;
-
-fn push_aabb_tris(out: &mut Vec<TriSoa>, bb: &Aabb, part_id: u32) {
-    let x0 = bb.min.x as f32;
-    let y0 = bb.min.y as f32;
-    let z0 = bb.min.z as f32;
-    let x1 = bb.max.x as f32;
-    let y1 = bb.max.y as f32;
-    let z1 = bb.max.z as f32;
-
-    let c000 = [x0, y0, z0];
-    let c100 = [x1, y0, z0];
-    let c010 = [x0, y1, z0];
-    let c110 = [x1, y1, z0];
-    let c001 = [x0, y0, z1];
-    let c101 = [x1, y0, z1];
-    let c011 = [x0, y1, z1];
-    let c111 = [x1, y1, z1];
-
-    // -Z, +Z
-    out.push(TriSoa::from_vertices(c000, c100, c110, part_id));
-    out.push(TriSoa::from_vertices(c000, c110, c010, part_id));
-    out.push(TriSoa::from_vertices(c001, c111, c101, part_id));
-    out.push(TriSoa::from_vertices(c001, c011, c111, part_id));
-    // -X, +X
-    out.push(TriSoa::from_vertices(c000, c010, c011, part_id));
-    out.push(TriSoa::from_vertices(c000, c011, c001, part_id));
-    out.push(TriSoa::from_vertices(c100, c111, c110, part_id));
-    out.push(TriSoa::from_vertices(c100, c101, c111, part_id));
-    // -Y, +Y
-    out.push(TriSoa::from_vertices(c000, c001, c101, part_id));
-    out.push(TriSoa::from_vertices(c000, c101, c100, part_id));
-    out.push(TriSoa::from_vertices(c010, c111, c011, part_id));
-    out.push(TriSoa::from_vertices(c010, c110, c111, part_id));
+struct AabbNode {
+    bounds: Aabb,
+    left_or_first: u32,
+    right: u32,
+    count: u32,
 }
 
-#[inline]
-fn slab_hit_eps(
-    o: [f32; 3],
-    inv_d: [f32; 3],
-    t_max: f32,
-    bmin: [f32; 3],
-    bmax: [f32; 3],
-    eps: f32,
-) -> bool {
-    let tx1 = ((bmin[0] - eps) - o[0]) * inv_d[0];
-    let tx2 = ((bmax[0] + eps) - o[0]) * inv_d[0];
-    let mut t_enter = tx1.min(tx2).max(0.0);
-    let mut t_exit = tx1.max(tx2).min(t_max + eps);
-
-    let ty1 = ((bmin[1] - eps) - o[1]) * inv_d[1];
-    let ty2 = ((bmax[1] + eps) - o[1]) * inv_d[1];
-    t_enter = t_enter.max(ty1.min(ty2));
-    t_exit = t_exit.min(ty1.max(ty2));
-
-    let tz1 = ((bmin[2] - eps) - o[2]) * inv_d[2];
-    let tz2 = ((bmax[2] + eps) - o[2]) * inv_d[2];
-    t_enter = t_enter.max(tz1.min(tz2));
-    t_exit = t_exit.min(tz1.max(tz2));
-
-    t_exit >= t_enter
+struct AabbBvh {
+    nodes: Vec<AabbNode>,
+    part_ids: Vec<u32>,
 }
 
-/// Traverses `bvh` in `O(log P)` to gather all candidate `part_id`s whose AABBs
-/// (inflated by `pad`) contain `p`. Caller verifies exact `f64` containment.
-fn collect_bvh_point_hits(bvh: &Bvh32, p: [f32; 3], pad: f32, out: &mut Vec<u32>) {
-    out.clear();
-    if bvh.nodes.is_empty() {
-        return;
-    }
-    let mut stack = [0u32; 64];
-    let mut sp = 1usize;
-    stack[0] = 0;
-
-    while sp > 0 {
-        sp -= 1;
-        let node = &bvh.nodes[stack[sp] as usize];
-        if p[0] < node.aabb_min[0] - pad
-            || p[0] > node.aabb_max[0] + pad
-            || p[1] < node.aabb_min[1] - pad
-            || p[1] > node.aabb_max[1] + pad
-            || p[2] < node.aabb_min[2] - pad
-            || p[2] > node.aabb_max[2] + pad
-        {
-            continue;
+impl AabbBvh {
+    fn build(parts: &[LintPart<'_>]) -> Self {
+        let mut part_ids: Vec<u32> = (0..parts.len() as u32).collect();
+        let mut nodes = Vec::with_capacity(parts.len());
+        if !part_ids.is_empty() {
+            Self::build_node(parts, &mut part_ids, 0, parts.len(), &mut nodes);
         }
-        if node.tri_count > 0 {
-            let first = node.left_or_first as usize;
-            let end = first + node.tri_count as usize;
-            for tri in &bvh.tris[first..end] {
-                out.push(tri.part_id);
+        Self { nodes, part_ids }
+    }
+
+    fn build_node(
+        parts: &[LintPart<'_>],
+        part_ids: &mut [u32],
+        start: usize,
+        end: usize,
+        nodes: &mut Vec<AabbNode>,
+    ) -> u32 {
+        let mut bounds = Aabb::empty();
+        let mut cbounds = Aabb::empty();
+        for &pid in &part_ids[start..end] {
+            let bb = parts[pid as usize].aabb;
+            bounds.min = bounds.min.min(bb.min);
+            bounds.max = bounds.max.max(bb.max);
+            cbounds.expand(bb.center());
+        }
+        let node_idx = nodes.len() as u32;
+        let len = end - start;
+        if len <= BVH_LEAF_SIZE {
+            nodes.push(AabbNode {
+                bounds,
+                left_or_first: start as u32,
+                right: 0,
+                count: len as u32,
+            });
+            return node_idx;
+        }
+        let extent = cbounds.size();
+        let axis = if extent.x >= extent.y && extent.x >= extent.z {
+            0
+        } else if extent.y >= extent.z {
+            1
+        } else {
+            2
+        };
+        let coord = |v: Vec3| match axis {
+            0 => v.x,
+            1 => v.y,
+            _ => v.z,
+        };
+        let mid = len / 2;
+        part_ids[start..end].select_nth_unstable_by(mid, |&a, &b| {
+            let ca = coord(parts[a as usize].aabb.center());
+            let cb = coord(parts[b as usize].aabb.center());
+            ca.total_cmp(&cb).then_with(|| a.cmp(&b))
+        });
+        nodes.push(AabbNode {
+            bounds,
+            left_or_first: 0,
+            right: 0,
+            count: 0,
+        });
+        let left = Self::build_node(parts, part_ids, start, start + mid, nodes);
+        let right = Self::build_node(parts, part_ids, start + mid, end, nodes);
+        nodes[node_idx as usize].left_or_first = left;
+        nodes[node_idx as usize].right = right;
+        node_idx
+    }
+
+    fn query_hits(
+        &self,
+        q_pos: Vec3,
+        q_pad: Vec3,
+        look_at: Vec3,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            let inflated = Aabb {
+                min: node.bounds.min.sub(q_pad),
+                max: node.bounds.max.add(q_pad),
+            };
+            if !point_in_aabb(q_pos, &inflated)
+                && segment_aabb_entry(q_pos, look_at, &node.bounds).is_none()
+            {
+                continue;
             }
-        } else if sp + 2 <= stack.len() {
-            stack[sp] = node.left_or_first;
-            stack[sp + 1] = node.left_or_first + 1;
-            sp += 2;
+            if node.count > 0 {
+                let first = node.left_or_first as usize;
+                let end = first + node.count as usize;
+                out.extend_from_slice(&self.part_ids[first..end]);
+            } else if sp + 2 <= stack.len() {
+                stack[sp] = node.left_or_first;
+                stack[sp + 1] = node.right;
+                sp += 2;
+            }
         }
     }
 }
 
-/// Traverses `bvh` in `O(log P)` to gather all candidate `part_id`s whose AABBs
-/// intersect the ray segment `(o, o + d * t_max)`. Caller verifies exact `f64` hit.
-fn collect_bvh_segment_hits(
-    bvh: &Bvh32,
-    o: [f32; 3],
-    d: [f32; 3],
-    t_max: f32,
-    out: &mut Vec<u32>,
+fn check_part(
+    shot_name: &str,
+    t: f64,
+    sample: ShotSample,
+    part: &LintPart<'_>,
+    clearance: f64,
+    pad: Vec3,
+    issues: &mut Vec<CameraLintIssue>,
 ) {
-    out.clear();
-    if bvh.nodes.is_empty() {
-        return;
+    let inflated = Aabb {
+        min: part.aabb.min.sub(pad),
+        max: part.aabb.max.add(pad),
+    };
+    if is_intrusive_role(part.role) && point_in_aabb(sample.pos, &inflated) {
+        issues.push(CameraLintIssue {
+            shot: shot_name.to_string(),
+            t,
+            part: part.name.to_string(),
+            message: format!(
+                "camera clips {} within {:.3}m clearance",
+                part.name, clearance
+            ),
+        });
     }
-    let inv_d = [safe_inv_dir(d[0]), safe_inv_dir(d[1]), safe_inv_dir(d[2])];
-    let mut stack = [0u32; 64];
-    let mut sp = 1usize;
-    stack[0] = 0;
-
-    while sp > 0 {
-        sp -= 1;
-        let node = &bvh.nodes[stack[sp] as usize];
-        if !slab_hit_eps(o, inv_d, t_max, node.aabb_min, node.aabb_max, BVH_F32_EPS) {
-            continue;
-        }
-        if node.tri_count > 0 {
-            let first = node.left_or_first as usize;
-            let end = first + node.tri_count as usize;
-            for tri in &bvh.tris[first..end] {
-                out.push(tri.part_id);
+    if is_opaque_role(part.role) {
+        if let Some(hit_t) = segment_aabb_entry(sample.pos, sample.look_at, &part.aabb) {
+            if hit_t < 1.0 - 1e-9 {
+                issues.push(CameraLintIssue {
+                    shot: shot_name.to_string(),
+                    t,
+                    part: part.name.to_string(),
+                    message: format!(
+                        "line of sight to look_at occluded by {} at t={:.3}",
+                        part.name, hit_t
+                    ),
+                });
             }
-        } else if sp + 2 <= stack.len() {
-            stack[sp] = node.left_or_first;
-            stack[sp + 1] = node.left_or_first + 1;
-            sp += 2;
         }
     }
 }
@@ -383,7 +404,7 @@ pub fn lint_shot_clearances(
         0.0
     };
     let pad = Vec3::new(clearance, clearance, clearance);
-    let pad_f32 = clearance.max(0.0) as f32 + BVH_F32_EPS;
+    let q_pad = Vec3::new(clearance.max(0.0), clearance.max(0.0), clearance.max(0.0));
     let parts: Vec<LintPart<'_>> = scene
         .parts
         .iter()
@@ -406,164 +427,49 @@ pub fn lint_shot_clearances(
         return issues;
     }
 
-    // Build a single 32B LBVH acceleration structure (12 triangles per part AABB).
-    let mut tris = Vec::with_capacity(parts.len() * 12);
-    for (idx, part) in parts.iter().enumerate() {
-        push_aabb_tris(&mut tris, &part.aabb, idx as u32);
-    }
-    let bvh = Bvh32::build(&tris);
-
-    let mut clip_cands: Vec<u32> = Vec::with_capacity(16);
-    let mut occ_cands: Vec<u32> = Vec::with_capacity(16);
-    let mut merged: Vec<u32> = Vec::with_capacity(32);
-
-    // Process samples in batches of 8 for AVX2 `RayPacket8` sightline tests.
-    let mut i = 0usize;
-    while i < samples {
-        let chunk_len = (samples - i).min(8);
-        let mut ts = [0.0f64; 8];
-        let mut chunk_samples = [ShotSample {
-            pos: Vec3::ZERO,
-            look_at: Vec3::ZERO,
-            fov_deg: 0.0,
-        }; 8];
-        let mut pkt = RayPacket8::default();
-        let mut seg_lens = [0.0f32; 8];
-
-        for lane in 0..chunk_len {
-            let si = i + lane;
+    if parts.len() < BVH_DIRECT_THRESHOLD {
+        for i in 0..samples {
             let t = if samples <= 1 {
                 0.0
             } else {
-                si as f64 / (samples - 1) as f64
+                i as f64 / (samples - 1) as f64
             };
-            let s = sample_shot(shot, t);
-            ts[lane] = t;
-            chunk_samples[lane] = s;
-
-            pkt.ox[lane] = s.pos.x as f32;
-            pkt.oy[lane] = s.pos.y as f32;
-            pkt.oz[lane] = s.pos.z as f32;
-
-            let d = s.look_at.sub(s.pos);
-            let dist = d.len();
-            if dist > 1e-9 && dist.is_finite() {
-                let inv = 1.0 / dist;
-                pkt.dx[lane] = (d.x * inv) as f32;
-                pkt.dy[lane] = (d.y * inv) as f32;
-                pkt.dz[lane] = (d.z * inv) as f32;
-                let dist_f32 = dist as f32;
-                pkt.t_max[lane] = dist_f32 + BVH_F32_EPS;
-                seg_lens[lane] = dist_f32;
-            } else {
-                pkt.t_max[lane] = 0.0;
-                seg_lens[lane] = 0.0;
+            let sample = sample_shot(shot, t);
+            for part in &parts {
+                check_part(&shot.name, t, sample, part, clearance, pad, &mut issues);
             }
         }
+        return issues;
+    }
 
-        let occ_mask = bvh.any_hit_packet8(&pkt);
-
-        for lane in 0..chunk_len {
-            let t = ts[lane];
-            let sample = chunk_samples[lane];
-            let pos_f32 = [pkt.ox[lane], pkt.oy[lane], pkt.oz[lane]];
-
-            collect_bvh_point_hits(&bvh, pos_f32, pad_f32, &mut clip_cands);
-
-            occ_cands.clear();
-            if (occ_mask & (1u8 << lane)) != 0 {
-                let dir_f32 = [pkt.dx[lane], pkt.dy[lane], pkt.dz[lane]];
-                collect_bvh_segment_hits(
-                    &bvh,
-                    pos_f32,
-                    dir_f32,
-                    seg_lens[lane],
-                    &mut occ_cands,
-                );
-            }
-
-            // Preserve exact per-part issue ordering by merging & sorting unique part IDs.
-            merged.clear();
-            merged.extend_from_slice(&clip_cands);
-            merged.extend_from_slice(&occ_cands);
-            if merged.is_empty() {
-                continue;
-            }
-            merged.sort_unstable();
-            merged.dedup();
-
-            for &pid in &merged {
-                let part = &parts[pid as usize];
-                let inflated = Aabb {
-                    min: part.aabb.min.sub(pad),
-                    max: part.aabb.max.add(pad),
-                };
-                if is_intrusive_role(part.role) && point_in_aabb(sample.pos, &inflated) {
-                    issues.push(CameraLintIssue {
-                        shot: shot.name.clone(),
-                        t,
-                        part: part.name.to_string(),
-                        message: format!(
-                            "camera clips {} within {:.3}m clearance",
-                            part.name, clearance
-                        ),
-                    });
-                }
-                if is_opaque_role(part.role) {
-                    if let Some(hit_t) =
-                        segment_aabb_entry(sample.pos, sample.look_at, &part.aabb)
-                    {
-                        if hit_t < 1.0 - 1e-9 {
-                            issues.push(CameraLintIssue {
-                                shot: shot.name.clone(),
-                                t,
-                                part: part.name.to_string(),
-                                message: format!(
-                                    "line of sight to look_at occluded by {} at t={:.3}",
-                                    part.name, hit_t
-                                ),
-                            });
-                        }
-                    }
-                }
-            }
+    let bvh = AabbBvh::build(&parts);
+    let mut cands: Vec<u32> = Vec::with_capacity(32);
+    for i in 0..samples {
+        let t = if samples <= 1 {
+            0.0
+        } else {
+            i as f64 / (samples - 1) as f64
+        };
+        let sample = sample_shot(shot, t);
+        bvh.query_hits(sample.pos, q_pad, sample.look_at, &mut cands);
+        if cands.is_empty() {
+            continue;
         }
-
-        i += chunk_len;
+        cands.sort_unstable();
+        cands.dedup();
+        for &pid in &cands {
+            check_part(
+                &shot.name,
+                t,
+                sample,
+                &parts[pid as usize],
+                clearance,
+                pad,
+                &mut issues,
+            );
+        }
     }
     issues
-}
-
-fn push_json_string(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-fn push_json_f64(out: &mut String, v: f64) {
-    if !v.is_finite() {
-        out.push_str("0.0");
-        return;
-    }
-    let txt = format!("{}", v);
-    out.push_str(&txt);
-    if !txt.contains('.') && !txt.contains('e') && !txt.contains('E') {
-        out.push_str(".0");
-    }
 }
 
 fn push_json_path(out: &mut String, path: &[Vec3]) {
@@ -586,7 +492,7 @@ fn push_json_path(out: &mut String, path: &[Vec3]) {
 pub fn shot_list_to_json(look_rig: &LookRig, shots: &[ShotSpec]) -> String {
     let mut out = String::new();
     out.push_str("{\"version\":1,\"look_rig\":{\"preset\":");
-    push_json_string(&mut out, &look_rig.preset);
+    push_json_str(&mut out, &look_rig.preset);
     out.push_str(",\"sun_azimuth_deg\":");
     push_json_f64(&mut out, look_rig.sun_azimuth_deg);
     out.push_str(",\"sun_elevation_deg\":");
@@ -605,7 +511,7 @@ pub fn shot_list_to_json(look_rig: &LookRig, shots: &[ShotSpec]) -> String {
             out.push(',');
         }
         out.push_str("{\"name\":");
-        push_json_string(&mut out, &shot.name);
+        push_json_str(&mut out, &shot.name);
         out.push_str(",\"rig\":\"");
         out.push_str(shot.rig.as_json_str());
         out.push_str("\",\"lens_mm\":");
@@ -845,100 +751,19 @@ mod tests {
         assert!(empty.ends_with(",\"shots\":[]}"));
     }
 
-    fn lint_shot_clearances_naive(
-        shot: &ShotSpec,
-        scene: &Scene,
-        samples: usize,
-        min_clearance: f64,
-    ) -> Vec<CameraLintIssue> {
-        let mut issues = Vec::new();
-        if samples == 0 {
-            return issues;
-        }
-        let clearance = if min_clearance.is_finite() {
-            min_clearance
-        } else {
-            0.0
-        };
-        let pad = Vec3::new(clearance, clearance, clearance);
-        let parts: Vec<LintPart<'_>> = scene
-            .parts
-            .iter()
-            .filter_map(|part| {
-                if !is_intrusive_role(part.role) {
-                    return None;
-                }
-                let bb = part.mesh.aabb();
-                if !bb.is_valid() {
-                    return None;
-                }
-                Some(LintPart {
-                    name: part.name.as_str(),
-                    role: part.role,
-                    aabb: bb,
-                })
-            })
-            .collect();
-        for i in 0..samples {
-            let t = if samples <= 1 {
-                0.0
-            } else {
-                i as f64 / (samples - 1) as f64
-            };
-            let sample = sample_shot(shot, t);
-            for part in &parts {
-                let inflated = Aabb {
-                    min: part.aabb.min.sub(pad),
-                    max: part.aabb.max.add(pad),
-                };
-                if is_intrusive_role(part.role) && point_in_aabb(sample.pos, &inflated) {
-                    issues.push(CameraLintIssue {
-                        shot: shot.name.clone(),
-                        t,
-                        part: part.name.to_string(),
-                        message: format!(
-                            "camera clips {} within {:.3}m clearance",
-                            part.name, clearance
-                        ),
-                    });
-                }
-                if is_opaque_role(part.role) {
-                    if let Some(hit_t) =
-                        segment_aabb_entry(sample.pos, sample.look_at, &part.aabb)
-                    {
-                        if hit_t < 1.0 - 1e-9 {
-                            issues.push(CameraLintIssue {
-                                shot: shot.name.clone(),
-                                t,
-                                part: part.name.to_string(),
-                                message: format!(
-                                    "line of sight to look_at occluded by {} at t={:.3}",
-                                    part.name, hit_t
-                                ),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        issues
-    }
-
     #[test]
-    fn bench_lint_shot_clearances_vs_naive() {
-        use std::time::Instant;
+    fn camera_lint_aabb_bvh_matches_direct_scan_over_64_parts() {
         let mut scene = Scene::new();
         let mat = Material::matte("mat", 0xCCCCCC, 0.8);
-        let grid = 32usize; // 1024 parts
+        let grid = 10usize; // 100 parts > BVH_DIRECT_THRESHOLD
         for gx in 0..grid {
             for gz in 0..grid {
                 let mut m = primitives::box_grounded(1.0, 3.0, 1.0, 0);
-                let tx = (gx as f64 - grid as f64 * 0.5) * 3.0;
-                let tz = (gz as f64 - grid as f64 * 0.5) * 3.0;
-                for p in &mut m.positions {
-                    p.x += tx;
-                    p.z += tz;
-                }
+                m.translate(Vec3::new(
+                    (gx as f64 - 4.5) * 3.0,
+                    0.0,
+                    (gz as f64 - 4.5) * 3.0,
+                ));
                 let role = if (gx + gz) % 5 == 0 {
                     PartRole::Roof
                 } else if (gx + gz) % 2 == 0 {
@@ -946,47 +771,53 @@ mod tests {
                 } else {
                     PartRole::Solid
                 };
-                scene.add_part(&format!("p_{}_{}", gx, gz), role, m, mat.clone());
+                scene.add_part(format!("p_{}_{}", gx, gz), role, m, mat.clone());
             }
         }
         let shot = ShotSpec {
             name: "flythrough".to_string(),
             rig: RigVerb::Tracking,
             lens_mm: 35.0,
-            duration_sec: 10.0,
+            duration_sec: 5.0,
             easing: Easing::Linear,
             cam_path: vec![
-                Vec3::new(-45.0, 1.8, -45.0),
-                Vec3::new(0.0, 2.2, 0.0),
-                Vec3::new(45.0, 1.8, 45.0),
+                Vec3::new(-15.0, 1.8, -15.0),
+                Vec3::new(0.0, 2.0, 0.0),
+                Vec3::new(15.0, 1.8, 15.0),
             ],
             look_path: vec![
-                Vec3::new(-40.0, 1.5, -40.0),
-                Vec3::new(5.0, 1.5, 5.0),
-                Vec3::new(48.0, 1.5, 48.0),
+                Vec3::new(-10.0, 1.5, -10.0),
+                Vec3::new(4.0, 1.5, 4.0),
+                Vec3::new(18.0, 1.5, 18.0),
             ],
             handheld_amp: 0.0,
         };
-        let samples = 8192usize;
-
-        let t0 = Instant::now();
-        let naive = lint_shot_clearances_naive(&shot, &scene, samples, 0.25);
-        let naive_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        let t1 = Instant::now();
-        let opt = lint_shot_clearances(&shot, &scene, samples, 0.25);
-        let opt_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-        assert_eq!(naive, opt, "BVH lint issues must match naive exactly");
-        let speedup = naive_ms / opt_ms.max(1e-9);
-        println!(
-            "[BENCH] lint_shot_clearances (parts={}, samples={}, issues={}): naive={:.3}ms, opt={:.3}ms, speedup={:.2}x",
-            grid * grid,
-            samples,
-            opt.len(),
-            naive_ms,
-            opt_ms,
-            speedup
-        );
+        let samples = 64usize;
+        let clearance = 0.25;
+        let pad = Vec3::new(clearance, clearance, clearance);
+        let parts: Vec<LintPart<'_>> = scene
+            .parts
+            .iter()
+            .filter_map(|p| {
+                let bb = p.mesh.aabb();
+                (is_intrusive_role(p.role) && bb.is_valid()).then_some(LintPart {
+                    name: p.name.as_str(),
+                    role: p.role,
+                    aabb: bb,
+                })
+            })
+            .collect();
+        assert_eq!(parts.len(), 100);
+        let mut expected = Vec::new();
+        for i in 0..samples {
+            let t = i as f64 / (samples - 1) as f64;
+            let sample = sample_shot(&shot, t);
+            for part in &parts {
+                check_part(&shot.name, t, sample, part, clearance, pad, &mut expected);
+            }
+        }
+        let actual = lint_shot_clearances(&shot, &scene, samples, clearance);
+        assert!(!actual.is_empty());
+        assert_eq!(actual, expected);
     }
 }

@@ -1,10 +1,9 @@
 //! Plinth Core: pure-Rust, zero-dependency, Y-up meter 3D geometry & glTF 2.0 kernel.
 
-pub mod plinthbin;
-
 pub mod glb;
 
 use std::f64::consts::PI;
+use std::fmt::Write as _;
 
 /// Double-precision 3D vector (canonical right-handed Y-up meters).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -152,16 +151,91 @@ impl Aabb {
     }
 }
 
-/// Robust 2D orientation determinant (>0 CCW, <0 CW, 0 collinear).
+/// FNV-1a 64-bit offset basis.
+pub const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a 64-bit prime multiplier.
+pub const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Feeds `bytes` into an existing FNV-1a 64-bit hash state.
 #[inline]
-pub fn orient2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
-    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+pub fn fnv1a_64_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+    }
+    hash
 }
 
-/// Robust 3D orientation determinant.
+/// Computes the 64-bit FNV-1a hash of `bytes`.
 #[inline]
-pub fn orient3d(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> f64 {
-    b.sub(a).cross(c.sub(a)).dot(d.sub(a))
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_bytes(FNV1A_64_OFFSET, bytes)
+}
+
+/// Appends a JSON-quoted string to `out`, escaping quotes, backslashes, and control characters.
+pub fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Appends a JSON number to `out` (non-finite values become `0.0`, integer floats keep `.0`).
+pub fn push_json_f64(out: &mut String, v: f64) {
+    if !v.is_finite() {
+        out.push_str("0.0");
+        return;
+    }
+    let v = if v == 0.0 { 0.0 } else { v };
+    let start = out.len();
+    let _ = write!(out, "{v}");
+    if !out[start..].bytes().any(|b| b == b'.' || b == b'e' || b == b'E') {
+        out.push_str(".0");
+    }
+}
+
+#[inline]
+pub fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+pub fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+pub fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Normalizes an `f32` 3-vector, falling back to `+Y` (`[0.0, 1.0, 0.0]`) if degenerate.
+#[inline]
+pub fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let l2 = dot3(v, v);
+    if l2 > 1e-20 && l2.is_finite() {
+        let inv = 1.0 / l2.sqrt();
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
 }
 
 /// Deterministic XorShift64* PRNG with named stream forking.
@@ -178,12 +252,7 @@ impl Rng {
     }
 
     pub fn fork(&self, label: &str) -> Self {
-        let mut h: u64 = self.state ^ 0xCBF2_9CE4_8422_2325;
-        for b in label.bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100_0000_01B3);
-        }
-        Self::new(h)
+        Self::new(fnv1a_64_bytes(self.state ^ FNV1A_64_OFFSET, label.as_bytes()))
     }
 
     pub fn next_u64(&mut self) -> u64 {
@@ -706,5 +775,36 @@ mod tests {
         assert!((a.clearance_to(&b_mesh.aabb()) - 0.5).abs() < 1e-9);
         b_mesh.translate(Vec3::new(-0.7, 0.0, 0.0));
         assert!(a.clearance_to(&b_mesh.aabb()) < 0.0);
+    }
+
+    #[test]
+    fn shared_helpers_hash_json_and_vec3() {
+        assert_eq!(fnv1a_64(b""), FNV1A_64_OFFSET);
+        assert_eq!(fnv1a_64(b"plinth"), fnv1a_64_bytes(fnv1a_64(b"pli"), b"nth"));
+
+        let mut s = String::new();
+        push_json_str(&mut s, "a\"b\\c\n\r\t\u{08}\u{0c}\u{01}");
+        assert_eq!(s, "\"a\\\"b\\\\c\\n\\r\\t\\b\\f\\u0001\"");
+
+        s.clear();
+        push_json_f64(&mut s, 3.0);
+        s.push(',');
+        push_json_f64(&mut s, 1.25);
+        s.push(',');
+        push_json_f64(&mut s, f64::NAN);
+        s.push(',');
+        push_json_f64(&mut s, f64::INFINITY);
+        s.push(',');
+        push_json_f64(&mut s, -0.0);
+        assert_eq!(s, "3.0,1.25,0.0,0.0,0.0");
+
+        let x = [1.0f32, 0.0, 0.0];
+        let y = [0.0f32, 1.0, 0.0];
+        assert_eq!(cross3(x, y), [0.0, 0.0, 1.0]);
+        assert_eq!(dot3(x, y), 0.0);
+        assert_eq!(sub3([3.0, 2.0, 1.0], [1.0, 2.0, 3.0]), [2.0, 0.0, -2.0]);
+        let n = normalize3([3.0, 4.0, 0.0]);
+        assert!((n[0] - 0.6).abs() < 1e-6 && (n[1] - 0.8).abs() < 1e-6);
+        assert_eq!(normalize3([0.0, 0.0, 0.0]), [0.0, 1.0, 0.0]);
     }
 }

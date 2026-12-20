@@ -1,9 +1,0 @@
-[package]
-name = "plinth-vehicle"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-description = "Procedural 11th-gen Honda Civic Sedan with exact metric dimensions, hinged driver door, interior cabin, and rotating 5-spoke wheels."
-
-[dependencies]
-plinth-core = { path = "../plinth-core" }

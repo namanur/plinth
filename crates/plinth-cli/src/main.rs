@@ -25,8 +25,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{}.tmp", process::id()));
+    PathBuf::from(name)
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    let tmp = unique_tmp_path(path);
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, path)?;
     Ok(())
@@ -532,7 +538,7 @@ fn build_demo_room() -> Scene {
     floor.translate(Vec3::new(0.0, -0.12, 0.0));
     scene.add_part("floor_oak", PartRole::Floor, floor, Material::matte("oak_floor", 0xD8C3A5, 0.72));
 
-    let (mut m_stems, mut m_leaves) = build_potted_plant(
+    let (mut m_stems, m_leaves) = build_potted_plant(
         &PlantSpec {
             style: LeafStyle::Monstera,
             stem_count: 7,
@@ -588,7 +594,7 @@ fn main() {
                 max_chain_turn_deg: 55.0,
             };
 
-            let glb_tmp = glb_path.with_extension("tmp");
+            let glb_tmp = unique_tmp_path(&glb_path);
             let tg0 = std::time::Instant::now();
             scene.export_glb(&glb_tmp).expect("failed to export city GLB");
             fs::rename(&glb_tmp, &glb_path).expect("failed atomic rename GLB");
@@ -635,7 +641,7 @@ fn main() {
             let polyline_count = polylines.len();
 
             println!(
-                "Plinth city-demo (Hero Gemini Craft) built:\n  GLB:      {}\n  Strokes:  {} ({} chained polylines)\n  Shots:    {} ({} cinema shots, {} camera lint issues)\n  Anchors:  {} ({} semantic anchors)\n  Audit:    {} (hash={}, status={:?}, issues={})\n  Geometry: {} parts, {} verts, {} tris",
+                "Plinth city-demo built:\n  GLB:      {}\n  Strokes:  {} ({} chained polylines)\n  Shots:    {} ({} cinema shots, {} camera lint issues)\n  Anchors:  {} ({} semantic anchors)\n  Audit:    {} (hash={}, status={:?}, issues={})\n  Geometry: {} parts, {} verts, {} tris",
                 glb_path.display(),
                 strokes_path.display(),
                 polyline_count,
@@ -669,16 +675,16 @@ fn main() {
             fs::create_dir_all(&out_dir).expect("failed to create output dir");
             let scene = build_demo_room();
             let glb_path = out_dir.join("demo_room.glb");
-            let glb_tmp = glb_path.with_extension("tmp");
+            let glb_tmp = unique_tmp_path(&glb_path);
             scene.export_glb(&glb_tmp).expect("failed to export GLB");
             fs::rename(&glb_tmp, &glb_path).expect("failed atomic rename GLB");
             println!("Plinth demo-room built: {} parts, {} tris", scene.parts.len(), scene.total_triangles());
         }
         "version" => {
-            println!("plinth 0.2.0 (core, arch, botany, strokes, cam, lint)");
+            println!(concat!("plinth ", env!("CARGO_PKG_VERSION"), " (core, arch, botany, strokes, cam, lint)"));
         }
         _ => {
-            println!("Plinth v0.2 — Pure-Rust LLM-Native Virtual-Set & Cinema Engine\n\nUsage:\n  plinth city-demo [out_dir] [--strict]\n  plinth demo-room [out_dir]\n  plinth version");
+            println!(concat!("Plinth v", env!("CARGO_PKG_VERSION"), " — Pure-Rust Virtual-Set & Cinema Engine\n\nUsage:\n  plinth city-demo [out_dir] [--strict]\n  plinth demo-room [out_dir]\n  plinth version"));
         }
     }
 }

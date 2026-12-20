@@ -3,6 +3,6 @@ name = "plinth-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zero-crate Merkle incremental scene DAG, TigerStyle arena telemetry, and persistent Unix-socket MCP daemon for Plinth"
+description = "Zero-crate incremental scene revision tracker and Unix-socket JSON-RPC 2.0 daemon for Plinth"
 
 [dependencies]

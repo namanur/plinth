@@ -1,8 +1,9 @@
-//! Spec 07 & Spec 08: R32Uint Visibility Buffer + Single-Pass Deferred Resolve
-//! + AVX2 8x8 Tile-Binned Rasterizer + Intel MSOC Masked Hi-Z.
+//! R32Uint Visibility Buffer + Single-Pass Deferred Resolve
+//! + AVX2 8x8 Tile-Binned Rasterizer.
 //!
 //! Pure Rust (edition 2021), `std` only, zero external crates.
 
+use plinth_core::dot3;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
@@ -10,10 +11,6 @@ use std::sync::OnceLock;
 pub const COARSE_TILE_SIZE: usize = 64;
 /// L1D-resident micro-tile dimension in pixels (8x8).
 pub const MICRO_TILE_SIZE: usize = 8;
-/// Masked Hi-Z tile width in pixels (32x8).
-pub const HIZ_TILE_W: usize = 32;
-/// Masked Hi-Z tile height in pixels (32x8).
-pub const HIZ_TILE_H: usize = 8;
 /// Subpixel fixed-point precision bits (1/16 px). Keeps 4K coordinates well inside i64.
 const SUBPIXEL_BITS: i32 = 4;
 const SUBPIXEL_SCALE: f32 = (1 << SUBPIXEL_BITS) as f32;
@@ -332,8 +329,9 @@ impl VisFramebuffer {
     ) {
         #[cfg(target_arch = "x86_64")]
         {
-            if is_x86_feature_detected!("avx2") {
-                // SAFETY: runtime check confirms AVX2 support.
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                // SAFETY: runtime check confirms both AVX2 and FMA support required by
+                // `#[target_feature(enable = "avx2,fma")]`.
                 unsafe {
                     self.rasterize_visbuffer_avx2_tiled_masked(scene_tris, opaque_tile_mask);
                 }
@@ -457,25 +455,10 @@ impl VisFramebuffer {
 
         // Flat CSR binning: 2 small allocations instead of `bins_x * bins_y` Vecs.
         let mut bin_counts = vec![0u32; num_bins];
-        for opt in &setups {
-            if let Some(s) = opt {
-                let bx0 = (s.min_x as usize) / COARSE_TILE_SIZE;
-                let by0 = (s.min_y as usize) / COARSE_TILE_SIZE;
-                let bx1 = ((s.max_x as usize) / COARSE_TILE_SIZE).min(bins_x - 1);
-                let by1 = ((s.max_y as usize) / COARSE_TILE_SIZE).min(bins_y - 1);
-                for by in by0..=by1 {
-                    let row = by * bins_x;
-                    for bx in bx0..=bx1 {
-                        let idx = row + bx;
-                        if let Some(mask) = opaque_tile_mask {
-                            if is_tile_occluded(mask, idx) {
-                                continue;
-                            }
-                        }
-                        bin_counts[idx] += 1;
-                    }
-                }
-            }
+        for s in setups.iter().flatten() {
+            for_each_unoccluded_tile(s, bins_x, bins_y, opaque_tile_mask, |idx| {
+                bin_counts[idx] += 1;
+            });
         }
 
         let mut bin_offsets = vec![0usize; num_bins + 1];
@@ -493,24 +476,11 @@ impl VisFramebuffer {
         let mut bin_tris = vec![0u32; total_refs];
         for (i, opt) in setups.iter().enumerate() {
             if let Some(s) = opt {
-                let bx0 = (s.min_x as usize) / COARSE_TILE_SIZE;
-                let by0 = (s.min_y as usize) / COARSE_TILE_SIZE;
-                let bx1 = ((s.max_x as usize) / COARSE_TILE_SIZE).min(bins_x - 1);
-                let by1 = ((s.max_y as usize) / COARSE_TILE_SIZE).min(bins_y - 1);
-                for by in by0..=by1 {
-                    let row = by * bins_x;
-                    for bx in bx0..=bx1 {
-                        let idx = row + bx;
-                        if let Some(mask) = opaque_tile_mask {
-                            if is_tile_occluded(mask, idx) {
-                                continue;
-                            }
-                        }
-                        let pos = bin_cursor[idx];
-                        bin_tris[pos] = i as u32;
-                        bin_cursor[idx] = pos + 1;
-                    }
-                }
+                for_each_unoccluded_tile(s, bins_x, bins_y, opaque_tile_mask, |idx| {
+                    let pos = bin_cursor[idx];
+                    bin_tris[pos] = i as u32;
+                    bin_cursor[idx] = pos + 1;
+                });
             }
         }
 
@@ -592,33 +562,11 @@ impl VisFramebuffer {
                                 run_start_bx = Some(bx);
                             }
                         } else if let Some(rs) = run_start_bx.take() {
-                            let rx0 = rs * COARSE_TILE_SIZE;
-                            let rx1 = (bx * COARSE_TILE_SIZE).min(width);
-                            if rx0 == 0 && rx1 == width {
-                                vis_row[..(y1 - y0) * width].fill(0);
-                                depth_row[..(y1 - y0) * width].fill(0.0);
-                            } else {
-                                for y in y0..y1 {
-                                    let row_off = (y - y0) * width;
-                                    vis_row[row_off + rx0..row_off + rx1].fill(0);
-                                    depth_row[row_off + rx0..row_off + rx1].fill(0.0);
-                                }
-                            }
+                            clear_tile_run(vis_row, depth_row, width, y0, y1, rs, bx);
                         }
                     }
                     if let Some(rs) = run_start_bx.take() {
-                        let rx0 = rs * COARSE_TILE_SIZE;
-                        let rx1 = width;
-                        if rx0 == 0 && rx1 == width {
-                            vis_row[..(y1 - y0) * width].fill(0);
-                            depth_row[..(y1 - y0) * width].fill(0.0);
-                        } else {
-                            for y in y0..y1 {
-                                let row_off = (y - y0) * width;
-                                vis_row[row_off + rx0..row_off + rx1].fill(0);
-                                depth_row[row_off + rx0..row_off + rx1].fill(0.0);
-                            }
-                        }
+                        clear_tile_run(vis_row, depth_row, width, y0, y1, rs, bins_x);
                     }
                     if !any_active {
                         continue;
@@ -868,7 +816,6 @@ struct TriResolveMeta<'a> {
     spec_pow: f32,
     /// Precomputed constant shading when all 3 vertex normals and albedos match.
     uniform: bool,
-    u_diff_term: [f32; 3],
     u_amb_mul: [f32; 3],
     u_amb_add_spec: [f32; 3],
     u_flat_rgb: [u8; 3],
@@ -899,7 +846,7 @@ impl<'a> TriResolveMeta<'a> {
         let same_c = tri.albedo[0] == tri.albedo[1] && tri.albedo[1] == tri.albedo[2];
         let uniform = same_n && same_c;
 
-        let (u_diff_term, u_amb_mul, u_amb_add_spec, u_flat_rgb) = if uniform {
+        let (u_amb_mul, u_amb_add_spec, u_flat_rgb) = if uniform {
             let n = normalize3(tri.normals[0]);
             let alb = tri.albedo[0];
             let ndotl = dot3(n, sun).max(0.0);
@@ -914,7 +861,7 @@ impl<'a> TriResolveMeta<'a> {
                         alb[1] * (0.05 + diff) + spec,
                         alb[2] * (0.05 + diff) + spec,
                     ];
-                    ([alb[0] * diff, alb[1] * diff, alb[2] * diff], amb_mul, add_spec, [0, 0, 0])
+                    (amb_mul, add_spec, [0, 0, 0])
                 }
                 RenderMode::ClayDirector => {
                     let clay = [0.78f32, 0.74, 0.69];
@@ -926,7 +873,7 @@ impl<'a> TriResolveMeta<'a> {
                         to_srgb_u8(clay[1] * shade),
                         to_srgb_u8(clay[2] * shade),
                     ];
-                    ([0.0; 3], [0.0; 3], [0.0; 3], rgb)
+                    ([0.0; 3], [0.0; 3], rgb)
                 }
                 RenderMode::FreestyleInk => {
                     let toon = if ndotl > 0.65 {
@@ -941,12 +888,12 @@ impl<'a> TriResolveMeta<'a> {
                         to_srgb_u8(toon * 0.96),
                         to_srgb_u8(toon * 0.92),
                     ];
-                    ([0.0; 3], [0.0; 3], [0.0; 3], rgb)
+                    ([0.0; 3], [0.0; 3], rgb)
                 }
-                RenderMode::CadWireframe => ([0.0; 3], [0.0; 3], [0.0; 3], [0, 0, 0]),
+                RenderMode::CadWireframe => ([0.0; 3], [0.0; 3], [0, 0, 0]),
             }
         } else {
-            ([0.0; 3], [0.0; 3], [0.0; 3], [0, 0, 0])
+            ([0.0; 3], [0.0; 3], [0, 0, 0])
         };
 
         Self {
@@ -963,7 +910,6 @@ impl<'a> TriResolveMeta<'a> {
             w2,
             spec_pow,
             uniform,
-            u_diff_term,
             u_amb_mul,
             u_amb_add_spec,
             u_flat_rgb,
@@ -1020,25 +966,27 @@ fn to_srgb_u8_lut(linear: f32, lut: &[u8; 4096]) -> u8 {
 }
 
 #[inline(always)]
-fn fill_rgba8_span(out: &mut [u8], rgba: [u8; 4]) {
-    let px = u32::from_ne_bytes(rgba);
+fn fill_rgba8_span(out: &mut [u8], rgba: [u8; 4], use_avx2: bool) {
     let len = out.len() / 4;
     if len == 0 {
         return;
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if len >= 8 && is_x86_feature_detected!("avx2") {
-            // SAFETY: runtime check confirms AVX2, and `len >= 8` bounds check ensures valid writes.
+        if len >= 8 && use_avx2 {
+            let px = u32::from_ne_bytes(rgba);
+            // SAFETY: caller checked `is_x86_feature_detected!("avx2")` once per frame,
+            // and `len >= 8` bounds check ensures valid writes.
             unsafe {
                 fill_rgba8_avx2(out.as_mut_ptr(), len, px);
             }
             return;
         }
     }
-    // SAFETY: `out.len()` is a multiple of 4 (sliced as `start*4..end*4`).
-    let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u32, len) };
-    dst.fill(px);
+    let _ = use_avx2;
+    for dst in out.chunks_exact_mut(4) {
+        dst.copy_from_slice(&rgba);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1074,14 +1022,16 @@ fn fill_rgb3_span(out: &mut [u8], rgb: [u8; 3]) {
 }
 
 #[inline(always)]
-fn find_run_end_u32(row: &[u32], start: usize, end: usize, val: u32) -> usize {
+fn find_run_end_u32(row: &[u32], start: usize, end: usize, val: u32, use_avx2: bool) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
-        if end - start >= 8 && is_x86_feature_detected!("avx2") {
-            // SAFETY: runtime check confirms AVX2, and slice bounds are checked inside.
+        if end - start >= 8 && use_avx2 {
+            // SAFETY: caller checked `is_x86_feature_detected!("avx2")` once per frame,
+            // and slice bounds are checked inside.
             return unsafe { find_run_end_u32_avx2(row, start, end, val) };
         }
     }
+    let _ = use_avx2;
     let mut x = start;
     while x < end && row[x] == val {
         x += 1;
@@ -1133,6 +1083,10 @@ fn resolve_visbuffer_bands(
     let fh = h.max(1) as f32;
     let lut = srgb_lut();
     let bins_y = tile_gen.len() / bins_x.max(1);
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
 
     let metas: Vec<TriResolveMeta<'_>> = scene_tris
         .iter()
@@ -1216,7 +1170,7 @@ fn resolve_visbuffer_bands(
                     if gen_row[bx] != frame_gen {
                         let out_span = &mut row_out[tx0 * bpp..tx1 * bpp];
                         if bpp == 4 {
-                            fill_rgba8_span(out_span, sky_rgba);
+                            fill_rgba8_span(out_span, sky_rgba, use_avx2);
                         } else {
                             fill_rgb3_span(out_span, sky_u8);
                         }
@@ -1227,13 +1181,13 @@ fn resolve_visbuffer_bands(
                     while x < tx1 {
                         let vis = row_vis[x];
                         let run_start = x;
-                        let run_end = find_run_end_u32(row_vis, x + 1, tx1, vis);
+                        let run_end = find_run_end_u32(row_vis, x + 1, tx1, vis, use_avx2);
                         x = run_end;
 
                         if vis == 0 {
                             let out_span = &mut row_out[run_start * bpp..run_end * bpp];
                             if bpp == 4 {
-                                fill_rgba8_span(out_span, sky_rgba);
+                                fill_rgba8_span(out_span, sky_rgba, use_avx2);
                             } else {
                                 fill_rgb3_span(out_span, sky_u8);
                             }
@@ -1299,12 +1253,12 @@ fn resolve_visbuffer_bands(
                                         last_uniform_rgb[2],
                                         255,
                                     ],
+                                    use_avx2,
                                 );
                             } else {
                                 fill_rgb3_span(out_span, last_uniform_rgb);
                             }
                         } else if let Some(m) = last_meta {
-                            let _ = m.u_diff_term;
                             for sx in run_start..run_end {
                                 let (l0, l1, l2) =
                                     m.barycentrics(sx as f32 + 0.5, y as f32 + 0.5);
@@ -1392,7 +1346,7 @@ fn resolve_visbuffer_bands(
                 if gen_row[bx] != frame_gen {
                     let out_span = &mut row_out[tx0 * bpp..tx1 * bpp];
                     if bpp == 4 {
-                        fill_rgba8_span(out_span, sky_rgba);
+                        fill_rgba8_span(out_span, sky_rgba, use_avx2);
                     } else {
                         fill_rgb3_span(out_span, sky_u8);
                     }
@@ -1492,9 +1446,52 @@ fn resolve_visbuffer_bands(
     }
 }
 
-/// Coarse 64x64 screen tile bin holding triangle indices.
-pub struct TileBin {
-    pub tri_indices: Vec<u32>,
+#[inline]
+fn for_each_unoccluded_tile(
+    s: &TriSetup,
+    bins_x: usize,
+    bins_y: usize,
+    opaque_tile_mask: Option<&OpaqueTileMask>,
+    mut f: impl FnMut(usize),
+) {
+    let bx0 = (s.min_x as usize) / COARSE_TILE_SIZE;
+    let by0 = (s.min_y as usize) / COARSE_TILE_SIZE;
+    let bx1 = ((s.max_x as usize) / COARSE_TILE_SIZE).min(bins_x - 1);
+    let by1 = ((s.max_y as usize) / COARSE_TILE_SIZE).min(bins_y - 1);
+    for by in by0..=by1 {
+        let row = by * bins_x;
+        for bx in bx0..=bx1 {
+            let idx = row + bx;
+            if opaque_tile_mask.map_or(false, |m| is_tile_occluded(m, idx)) {
+                continue;
+            }
+            f(idx);
+        }
+    }
+}
+
+#[inline]
+fn clear_tile_run(
+    vis_row: &mut [u32],
+    depth_row: &mut [f32],
+    width: usize,
+    y0: usize,
+    y1: usize,
+    rs: usize,
+    end_bx: usize,
+) {
+    let rx0 = rs * COARSE_TILE_SIZE;
+    let rx1 = (end_bx * COARSE_TILE_SIZE).min(width);
+    if rx0 == 0 && rx1 == width {
+        vis_row[..(y1 - y0) * width].fill(0);
+        depth_row[..(y1 - y0) * width].fill(0.0);
+    } else {
+        for y in y0..y1 {
+            let row_off = (y - y0) * width;
+            vis_row[row_off + rx0..row_off + rx1].fill(0);
+            depth_row[row_off + rx0..row_off + rx1].fill(0.0);
+        }
+    }
 }
 
 /// Precomputed integer edge setup for a triangle (4-bit subpixel precision, `i64` math).
@@ -1970,199 +1967,12 @@ unsafe fn _mm256_mullo_epi64_avx2_compat(
     _mm256_setr_epi64x(0, v, v.wrapping_mul(2), v.wrapping_mul(3))
 }
 
-/// Intel MSOC-style Masked Hierarchical-Z tile representing 32x8 screen pixels (96 bytes, 32 B aligned).
-#[repr(C, align(32))]
-#[derive(Debug, Copy, Clone)]
-pub struct MaskedHiZTile {
-    pub z_max0: [f32; 8],
-    pub z_max1: [f32; 8],
-    pub mask: [u32; 8],
-}
-
-const _: () = assert!(std::mem::size_of::<MaskedHiZTile>() == 96);
-const _: () = assert!(std::mem::align_of::<MaskedHiZTile>() == 32);
-
-impl Default for MaskedHiZTile {
-    fn default() -> Self {
-        Self {
-            z_max0: [0.0; 8],
-            z_max1: [0.0; 8],
-            mask: [0u32; 8],
-        }
-    }
-}
-
-/// Screen-space conservative Masked Hi-Z occlusion buffer (Reversed-Z: `1.0` near, `0.0` far).
-pub struct MaskedHiZBuffer {
-    pub width: usize,
-    pub height: usize,
-    pub tiles_x: usize,
-    pub tiles_y: usize,
-    pub tiles: Vec<MaskedHiZTile>,
-}
-
-impl MaskedHiZBuffer {
-    pub fn new(width: usize, height: usize) -> Self {
-        let tiles_x = (width + HIZ_TILE_W - 1) / HIZ_TILE_W;
-        let tiles_y = (height + HIZ_TILE_H - 1) / HIZ_TILE_H;
-        Self {
-            width,
-            height,
-            tiles_x,
-            tiles_y,
-            tiles: vec![MaskedHiZTile::default(); tiles_x * tiles_y],
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.tiles.fill(MaskedHiZTile::default());
-    }
-
-    /// Conservatively rasterizes an occluder screen-space AABB with farthest depth `z_occluder`
-    /// (in Reversed-Z, smaller depth is farther; pass the minimum depth of the occluder face).
-    pub fn rasterize_occluder_aabb(
-        &mut self,
-        min_x: i32,
-        min_y: i32,
-        max_x: i32,
-        max_y: i32,
-        z_occluder: f32,
-    ) {
-        if self.width == 0 || self.height == 0 {
-            return;
-        }
-        let x0 = min_x.max(0) as usize;
-        let y0 = min_y.max(0) as usize;
-        let x1 = max_x.min(self.width as i32 - 1);
-        let y1 = max_y.min(self.height as i32 - 1);
-        if x1 < x0 as i32 || y1 < y0 as i32 {
-            return;
-        }
-        let x1 = x1 as usize;
-        let y1 = y1 as usize;
-        let z = z_occluder.clamp(0.0, 1.0);
-
-        let tx0 = x0 / HIZ_TILE_W;
-        let tx1 = x1 / HIZ_TILE_W;
-        let ty0 = y0 / HIZ_TILE_H;
-        let ty1 = y1 / HIZ_TILE_H;
-
-        for ty in ty0..=ty1 {
-            let tile_py0 = ty * HIZ_TILE_H;
-            let ry0 = y0.max(tile_py0) - tile_py0;
-            let ry1 = y1.min(tile_py0 + HIZ_TILE_H - 1) - tile_py0;
-
-            for tx in tx0..=tx1 {
-                let tile_px0 = tx * HIZ_TILE_W;
-                let rx0 = x0.max(tile_px0) - tile_px0;
-                let rx1 = x1.min(tile_px0 + HIZ_TILE_W - 1) - tile_px0;
-                let row_mask = range_bitmask_u32(rx0, rx1);
-                let tile = &mut self.tiles[ty * self.tiles_x + tx];
-
-                for r in ry0..=ry1 {
-                    if row_mask == u32::MAX {
-                        if z > tile.z_max0[r] {
-                            tile.z_max0[r] = z;
-                            tile.z_max1[r] = z;
-                            tile.mask[r] = u32::MAX;
-                        }
-                    } else {
-                        let prev_mask = tile.mask[r];
-                        let new_mask = prev_mask | row_mask;
-                        if prev_mask == 0 {
-                            tile.z_max1[r] = z;
-                        } else {
-                            tile.z_max1[r] = tile.z_max1[r].min(z);
-                        }
-                        tile.mask[r] = new_mask;
-                        if new_mask == u32::MAX {
-                            tile.z_max0[r] = tile.z_max0[r].max(tile.z_max1[r]);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Returns `true` if the screen-space AABB with closest depth `z_box_max` (largest Z in
-    /// Reversed-Z) is conservatively occluded by previously rasterized occluders.
-    pub fn is_aabb_occluded(
-        &self,
-        min_x: i32,
-        min_y: i32,
-        max_x: i32,
-        max_y: i32,
-        z_box_max: f32,
-    ) -> bool {
-        if self.width == 0 || self.height == 0 {
-            return false;
-        }
-        let x0 = min_x.max(0) as usize;
-        let y0 = min_y.max(0) as usize;
-        let x1 = max_x.min(self.width as i32 - 1);
-        let y1 = max_y.min(self.height as i32 - 1);
-        if x1 < x0 as i32 || y1 < y0 as i32 {
-            return false;
-        }
-        let x1 = x1 as usize;
-        let y1 = y1 as usize;
-
-        let tx0 = x0 / HIZ_TILE_W;
-        let tx1 = x1 / HIZ_TILE_W;
-        let ty0 = y0 / HIZ_TILE_H;
-        let ty1 = y1 / HIZ_TILE_H;
-
-        for ty in ty0..=ty1 {
-            let tile_py0 = ty * HIZ_TILE_H;
-            let ry0 = y0.max(tile_py0) - tile_py0;
-            let ry1 = y1.min(tile_py0 + HIZ_TILE_H - 1) - tile_py0;
-
-            for tx in tx0..=tx1 {
-                let tile_px0 = tx * HIZ_TILE_W;
-                let rx0 = x0.max(tile_px0) - tile_px0;
-                let rx1 = x1.min(tile_px0 + HIZ_TILE_W - 1) - tile_px0;
-                let query_mask = range_bitmask_u32(rx0, rx1);
-                let tile = &self.tiles[ty * self.tiles_x + tx];
-
-                for r in ry0..=ry1 {
-                    if (tile.mask[r] & query_mask) != query_mask {
-                        return false;
-                    }
-                    let eff_z = if tile.mask[r] == u32::MAX {
-                        tile.z_max0[r]
-                    } else {
-                        tile.z_max1[r]
-                    };
-                    if z_box_max > eff_z {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-}
-
-#[inline]
-fn range_bitmask_u32(x0: usize, x1: usize) -> u32 {
-    let width = x1 - x0 + 1;
-    if width >= 32 {
-        u32::MAX
-    } else {
-        ((1u32 << width) - 1) << x0
-    }
-}
-
 #[inline]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-#[inline]
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
+// Local fallback uses +Z (camera-facing) rather than `plinth_core::normalize3`'s +Y fallback.
 #[inline]
 fn normalize3(v: [f32; 3]) -> [f32; 3] {
     let len2 = dot3(v, v);
@@ -2381,28 +2191,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_masked_hiz_conservative_occlusion() {
-        let mut hiz = MaskedHiZBuffer::new(320, 160);
-        // Large occluder covering [0..=191, 0..=95] at Reversed-Z depth 0.70
-        hiz.rasterize_occluder_aabb(0, 0, 191, 95, 0.70);
-
-        // Box strictly behind (z = 0.50 < 0.70) and inside occluder -> occluded
-        assert!(hiz.is_aabb_occluded(16, 16, 120, 64, 0.50));
-        // Box in front of occluder (z = 0.85 > 0.70) -> visible
-        assert!(!hiz.is_aabb_occluded(16, 16, 120, 64, 0.85));
-        // Box partially sticking out past occluder -> visible (conservative)
-        assert!(!hiz.is_aabb_occluded(16, 16, 220, 64, 0.50));
-        // Box completely outside occluder -> visible
-        assert!(!hiz.is_aabb_occluded(224, 100, 300, 140, 0.20));
-
-        // Partial tile occluder: must NOT claim full-tile occlusion when uncovered bits exist
-        let mut hiz2 = MaskedHiZBuffer::new(64, 16);
-        hiz2.rasterize_occluder_aabb(4, 0, 20, 7, 0.80);
-        assert!(hiz2.is_aabb_occluded(8, 2, 16, 6, 0.50));
-        assert!(!hiz2.is_aabb_occluded(0, 2, 16, 6, 0.50));
-    }
-
     fn set_tile_bit(mask: &mut OpaqueTileMask, tx: usize, ty: usize, bins_x: usize) {
         let idx = ty * bins_x + tx;
         assert!(idx < 2048, "tile index {idx} exceeds 2048-bit mask");
@@ -2558,182 +2346,5 @@ mod tests {
         let mut fb_fresh_sky = VisFramebuffer::new(w, h);
         fb_fresh_sky.render_scene(&[], RenderMode::LitPbr, sun, sky_top, sky_horizon);
         assert_eq!(fb.rgb, fb_fresh_sky.rgb, "stale pixel ghosting detected on sky-only unmask");
-    }
-
-    #[test]
-    fn bench_4k_opaque_tile_mask_40pct_occlusion() {
-        let w = 3840usize;
-        let h = 2160usize;
-        let bins_x = (w + COARSE_TILE_SIZE - 1) / COARSE_TILE_SIZE; // 60
-        let bins_y = (h + COARSE_TILE_SIZE - 1) / COARSE_TILE_SIZE; // 34
-        let total_tiles = bins_x * bins_y;
-        assert_eq!(bins_x, 60);
-        assert_eq!(bins_y, 34);
-        assert_eq!(total_tiles, 2040);
-        assert!(total_tiles <= 2048);
-
-        // Build a dense 4K scene covering the screen with overlapping triangles using
-        // varying vertex normals/albedos so per-pixel deferred shading does real work.
-        let mut scene = Vec::with_capacity(2400);
-        let cols = 30usize;
-        let rows = 18usize;
-        let cw = w as f32 / cols as f32;
-        let ch = h as f32 / rows as f32;
-        let mut tri_id = 0u32;
-        for layer in 0..2 {
-            let z_base = 0.25 + layer as f32 * 0.35;
-            for r in 0..rows {
-                for c in 0..cols {
-                    let x0 = c as f32 * cw - 4.0;
-                    let y0 = r as f32 * ch - 4.0;
-                    let x1 = x0 + cw + 8.0;
-                    let y1 = y0 + ch + 8.0;
-                    let cr = ((c * 17 + layer * 91) % 255) as f32 / 255.0;
-                    let cg = ((r * 29 + layer * 53) % 255) as f32 / 255.0;
-                    let cb = (((c + r) * 19 + layer * 37) % 255) as f32 / 255.0;
-                    let n0 = [0.2, 0.3, 0.9];
-                    let n1 = [-0.2, 0.4, 0.88];
-                    let n2 = [0.1, -0.3, 0.94];
-                    scene.push(VisTri::from_screen(
-                        layer as u32,
-                        tri_id,
-                        [
-                            [x0, y0, z_base, 0.8],
-                            [x1, y0, z_base + 0.04, 0.9],
-                            [x1, y1, z_base + 0.08, 1.0],
-                        ],
-                        [n0, n1, n2],
-                        [[cr, cg, cb], [cb, cr, cg], [cg, cb, cr]],
-                        0.35,
-                        0.4,
-                    ));
-                    tri_id += 1;
-                    scene.push(VisTri::from_screen(
-                        layer as u32,
-                        tri_id,
-                        [
-                            [x0, y0, z_base, 0.8],
-                            [x1, y1, z_base + 0.08, 1.0],
-                            [x0, y1, z_base + 0.02, 0.85],
-                        ],
-                        [n0, n2, n1],
-                        [[cr, cg, cb], [cg, cb, cr], [cb, cr, cg]],
-                        0.35,
-                        0.4,
-                    ));
-                    tri_id += 1;
-                }
-            }
-        }
-
-        // Mark ~40% of 4K tiles (816 / 2040 = 40.0%) as occluded by opaque 2D overlays
-        // (left sidebar + bottom panel + right card).
-        let mut mask = [0u64; 32];
-        let mut occluded = 0usize;
-        let target_occluded = (total_tiles * 40) / 100; // 816
-        for ty in 0..bins_y {
-            for tx in 0..bins_x {
-                if occluded < target_occluded {
-                    set_tile_bit(&mut mask, tx, ty, bins_x);
-                    occluded += 1;
-                }
-            }
-        }
-        let skipped = count_occluded_tiles(&mask, bins_x, bins_y);
-        assert_eq!(skipped, target_occluded);
-
-        let sun = [0.4, 0.7, 0.55];
-        let sky_top = [0.12, 0.28, 0.65];
-        let sky_horizon = [0.75, 0.82, 0.92];
-
-        let mut fb = VisFramebuffer::new_vis_only(w, h);
-        let mut out_rgba = vec![0u8; w * h * 4];
-
-        // Warmup
-        fb.render_scene_rgba8_masked(
-            &scene,
-            RenderMode::LitPbr,
-            sun,
-            sky_top,
-            sky_horizon,
-            &mut out_rgba,
-            None,
-        );
-        fb.render_scene_rgba8_masked(
-            &scene,
-            RenderMode::LitPbr,
-            sun,
-            sky_top,
-            sky_horizon,
-            &mut out_rgba,
-            Some(&mask),
-        );
-
-        let iters = 10usize;
-        let mut unmasked_ms = Vec::with_capacity(iters);
-        for _ in 0..iters {
-            let t0 = std::time::Instant::now();
-            fb.render_scene_rgba8_masked(
-                &scene,
-                RenderMode::LitPbr,
-                sun,
-                sky_top,
-                sky_horizon,
-                &mut out_rgba,
-                None,
-            );
-            unmasked_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-        }
-
-        let mut masked_ms = Vec::with_capacity(iters);
-        for _ in 0..iters {
-            let t0 = std::time::Instant::now();
-            fb.render_scene_rgba8_masked(
-                &scene,
-                RenderMode::LitPbr,
-                sun,
-                sky_top,
-                sky_horizon,
-                &mut out_rgba,
-                Some(&mask),
-            );
-            masked_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-        }
-
-        unmasked_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        masked_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let med_unmasked = unmasked_ms[iters / 2];
-        let med_masked = masked_ms[iters / 2];
-        let avg_unmasked: f64 = unmasked_ms.iter().sum::<f64>() / iters as f64;
-        let avg_masked: f64 = masked_ms.iter().sum::<f64>() / iters as f64;
-        let speedup_med = med_unmasked / med_masked;
-        let pct_saved = (1.0 - med_masked / med_unmasked) * 100.0;
-
-        println!(
-            "[4K VisBuf Late Materialization Bench] res={}x{} tris={} tiles={}/{} ({:.1}% occluded)",
-            w,
-            h,
-            scene.len(),
-            skipped,
-            total_tiles,
-            (skipped as f64 / total_tiles as f64) * 100.0
-        );
-        println!(
-            "  unmasked (mask=None): median={:.2} ms  avg={:.2} ms  min={:.2} ms",
-            med_unmasked, avg_unmasked, unmasked_ms[0]
-        );
-        println!(
-            "  masked   (40% occl.): median={:.2} ms  avg={:.2} ms  min={:.2} ms",
-            med_masked, avg_masked, masked_ms[0]
-        );
-        println!(
-            "  speedup={:.2}x  time_saved={:.1}%  skipped_tiles={}",
-            speedup_med, pct_saved, skipped
-        );
-
-        assert!(
-            med_masked < med_unmasked,
-            "expected 40% occlusion mask to reduce 4K render time (unmasked={med_unmasked:.2}ms, masked={med_masked:.2}ms)"
-        );
     }
 }

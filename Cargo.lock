@@ -6,7 +6,6 @@ version = 4
 name = "plinth"
 version = "0.3.0"
 dependencies = [
- "plinth-actor",
  "plinth-arch",
  "plinth-botany",
  "plinth-cam",
@@ -15,14 +14,6 @@ dependencies = [
  "plinth-mcp",
  "plinth-render",
  "plinth-strokes",
- "plinth-vehicle",
-]
-
-[[package]]
-name = "plinth-actor"
-version = "0.3.0"
-dependencies = [
- "plinth-core",
 ]
 
 [[package]]
@@ -50,15 +41,12 @@ dependencies = [
 name = "plinth-cli"
 version = "0.3.0"
 dependencies = [
- "plinth-actor",
  "plinth-arch",
  "plinth-botany",
  "plinth-cam",
  "plinth-core",
  "plinth-lint",
- "plinth-render",
  "plinth-strokes",
- "plinth-vehicle",
 ]
 
 [[package]]
@@ -85,13 +73,6 @@ dependencies = [
 
 [[package]]
 name = "plinth-strokes"
-version = "0.3.0"
-dependencies = [
- "plinth-core",
-]
-
-[[package]]
-name = "plinth-vehicle"
 version = "0.3.0"
 dependencies = [
  "plinth-core",

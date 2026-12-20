@@ -3,7 +3,7 @@ name = "plinth-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Plinth CLI: headless pure-Rust 3D virtual sets, vehicles, articulated actors, cinema cameras, and Chrome-less ffmpeg video rendering."
+description = "Plinth CLI: headless pure-Rust 3D virtual sets, architecture, botany, strokes, cinema cameras, and structural QA."
 
 [[bin]]
 name = "plinth"
@@ -16,6 +16,3 @@ plinth-strokes = { path = "../plinth-strokes" }
 plinth-lint = { path = "../plinth-lint" }
 plinth-arch = { path = "../plinth-arch" }
 plinth-cam = { path = "../plinth-cam" }
-plinth-vehicle = { path = "../plinth-vehicle" }
-plinth-actor = { path = "../plinth-actor" }
-plinth-render = { path = "../plinth-render" }

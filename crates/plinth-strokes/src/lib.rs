@@ -1,9 +1,7 @@
 //! Plinth Strokes: pure-std Freestyle-style edge extraction, greedy polyline
 //! chaining with normalized arc-length `t`, and JSON stroke export.
 
-use std::fmt::Write as _;
-
-use plinth_core::{Scene, Vec3};
+use plinth_core::{push_json_f64, push_json_str, Scene, Vec3};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StrokeKind {
@@ -601,250 +599,48 @@ fn extract_part_strokes(part: &plinth_core::ScenePart, cfg: &StrokeConfig) -> Ve
 }
 
 pub fn extract_scene_strokes(scene: &Scene, cfg: &StrokeConfig) -> Vec<StrokePolyline> {
-    let n_parts = scene.parts.len();
-    if n_parts <= 2 {
-        let mut out = Vec::new();
-        for part in &scene.parts {
-            out.extend(extract_part_strokes(part, cfg));
-        }
-        return out;
+    let mut out = Vec::new();
+    for part in &scene.parts {
+        out.extend(extract_part_strokes(part, cfg));
     }
-
-    // Parallelize across available cores (2 workers) while preserving exact part order.
-    let mid = n_parts / 2;
-    let (left, right) = scene.parts.split_at(mid);
-    let (mut left_out, right_out) = std::thread::scope(|s| {
-        let h_left = s.spawn(|| {
-            let mut v = Vec::new();
-            for part in left {
-                v.extend(extract_part_strokes(part, cfg));
-            }
-            v
-        });
-        let mut r = Vec::new();
-        for part in right {
-            r.extend(extract_part_strokes(part, cfg));
-        }
-        (h_left.join().expect("stroke worker panicked"), r)
-    });
-    left_out.extend(right_out);
-    left_out
-}
-
-#[inline]
-fn push_json_string_bytes(out: &mut Vec<u8>, s: &str) {
-    out.push(b'"');
-    let bytes = s.as_bytes();
-    let mut start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        let esc: Option<&[u8]> = match b {
-            b'"' => Some(b"\\\""),
-            b'\\' => Some(b"\\\\"),
-            b'\n' => Some(b"\\n"),
-            b'\r' => Some(b"\\r"),
-            b'\t' => Some(b"\\t"),
-            0x08 => Some(b"\\b"),
-            0x0c => Some(b"\\f"),
-            c if c < 0x20 => {
-                if start < i {
-                    out.extend_from_slice(&bytes[start..i]);
-                }
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                out.extend_from_slice(&[
-                    b'\\',
-                    b'u',
-                    b'0',
-                    b'0',
-                    HEX[(c >> 4) as usize],
-                    HEX[(c & 0x0f) as usize],
-                ]);
-                start = i + 1;
-                continue;
-            }
-            _ => None,
-        };
-        if let Some(rep) = esc {
-            if start < i {
-                out.extend_from_slice(&bytes[start..i]);
-            }
-            out.extend_from_slice(rep);
-            start = i + 1;
-        }
-    }
-    if start < bytes.len() {
-        out.extend_from_slice(&bytes[start..]);
-    }
-    out.push(b'"');
-}
-
-struct StackFmt<'a> {
-    buf: &'a mut [u8],
-    len: usize,
-}
-
-impl<'a> std::fmt::Write for StackFmt<'a> {
-    #[inline]
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let bytes = s.as_bytes();
-        let end = self.len + bytes.len();
-        if end > self.buf.len() {
-            return Err(std::fmt::Error);
-        }
-        self.buf[self.len..end].copy_from_slice(bytes);
-        self.len = end;
-        Ok(())
-    }
-}
-
-#[inline]
-fn push_u64_digits(out: &mut Vec<u8>, mut n: u64) {
-    if n < 10 {
-        out.push(b'0' + n as u8);
-        return;
-    }
-    let mut tmp = [0u8; 20];
-    let mut i = 20usize;
-    while n > 0 {
-        i -= 1;
-        tmp[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    out.extend_from_slice(&tmp[i..]);
-}
-
-#[inline]
-fn push_json_f64_bytes(out: &mut Vec<u8>, v: f64) {
-    if !v.is_finite() {
-        out.extend_from_slice(b"0.0");
-        return;
-    }
-    let av = v.abs();
-    if av == 0.0 {
-        out.extend_from_slice(if v.is_sign_negative() { b"-0.0" } else { b"0.0" });
-        return;
-    }
-    // Fast path: 6-decimal fixed-point (sub-micron accuracy for 3D scene coords).
-    if (1e-5..1e9).contains(&av) {
-        let scaled = (av * 1_000_000.0).round() as u64;
-        if scaled == 0 {
-            out.extend_from_slice(b"0.0");
-            return;
-        }
-        if v.is_sign_negative() {
-            out.push(b'-');
-        }
-        let int_part = scaled / 1_000_000;
-        let mut frac = scaled % 1_000_000;
-        push_u64_digits(out, int_part);
-        if frac == 0 {
-            out.extend_from_slice(b".0");
-            return;
-        }
-        out.push(b'.');
-        let mut fbuf = [b'0'; 6];
-        let mut end = 6usize;
-        for i in (0..6).rev() {
-            fbuf[i] = b'0' + (frac % 10) as u8;
-            frac /= 10;
-        }
-        while end > 1 && fbuf[end - 1] == b'0' {
-            end -= 1;
-        }
-        out.extend_from_slice(&fbuf[..end]);
-        return;
-    }
-    let mut raw = [0u8; 64];
-    let mut fmt = StackFmt {
-        buf: &mut raw,
-        len: 0,
-    };
-    let _ = write!(fmt, "{}", v);
-    let n = fmt.len;
-    let bytes = &raw[..n];
-    out.extend_from_slice(bytes);
-    if !bytes.iter().any(|&b| b == b'.' || b == b'e' || b == b'E') {
-        out.extend_from_slice(b".0");
-    }
-}
-
-#[inline]
-fn push_json_f32_bytes(out: &mut Vec<u8>, v: f32) {
-    if !v.is_finite() {
-        out.extend_from_slice(b"0.0");
-        return;
-    }
-    if v == 0.0 {
-        out.extend_from_slice(if v.is_sign_negative() { b"-0.0" } else { b"0.0" });
-        return;
-    }
-    if v == 1.0 {
-        out.extend_from_slice(b"1.0");
-        return;
-    }
-    push_json_f64_bytes(out, v as f64);
-}
-
-fn encode_polylines_chunk(polylines: &[StrokePolyline], out: &mut Vec<u8>) {
-    for (pi, pl) in polylines.iter().enumerate() {
-        if pi > 0 {
-            out.push(b',');
-        }
-        out.extend_from_slice(b"{\"part\":");
-        push_json_string_bytes(out, &pl.part);
-        out.extend_from_slice(b",\"kind\":\"");
-        out.extend_from_slice(pl.kind.as_json_str().as_bytes());
-        out.extend_from_slice(b"\",\"points\":[");
-        for (i, p) in pl.points.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            out.push(b'[');
-            push_json_f64_bytes(out, p.x);
-            out.push(b',');
-            push_json_f64_bytes(out, p.y);
-            out.push(b',');
-            push_json_f64_bytes(out, p.z);
-            out.push(b']');
-        }
-        out.extend_from_slice(b"],\"t\":[");
-        for (i, t) in pl.arc_t.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            push_json_f32_bytes(out, *t);
-        }
-        out.extend_from_slice(b"]}");
-    }
+    out
 }
 
 pub fn strokes_to_json(polylines: &[StrokePolyline]) -> String {
-    if polylines.len() < 2048 {
-        let mut out = Vec::with_capacity(polylines.len().saturating_mul(160) + 32);
-        out.extend_from_slice(b"{\"version\":1,\"polylines\":[");
-        encode_polylines_chunk(polylines, &mut out);
-        out.extend_from_slice(b"]}");
-        // SAFETY: all appended tokens are ASCII and `pl.part` is valid UTF-8.
-        return unsafe { String::from_utf8_unchecked(out) };
+    let mut out = String::with_capacity(polylines.len().saturating_mul(160) + 32);
+    out.push_str("{\"version\":1,\"polylines\":[");
+    for (pi, pl) in polylines.iter().enumerate() {
+        if pi > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"part\":");
+        push_json_str(&mut out, &pl.part);
+        out.push_str(",\"kind\":\"");
+        out.push_str(pl.kind.as_json_str());
+        out.push_str("\",\"points\":[");
+        for (i, p) in pl.points.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('[');
+            push_json_f64(&mut out, p.x);
+            out.push(',');
+            push_json_f64(&mut out, p.y);
+            out.push(',');
+            push_json_f64(&mut out, p.z);
+            out.push(']');
+        }
+        out.push_str("],\"t\":[");
+        for (i, &t) in pl.arc_t.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_f64(&mut out, t as f64);
+        }
+        out.push_str("]}");
     }
-
-    let mid = polylines.len() / 2;
-    let (left, right) = polylines.split_at(mid);
-    let (mut buf_l, buf_r) = std::thread::scope(|s| {
-        let hl = s.spawn(|| {
-            let mut b = Vec::with_capacity(left.len().saturating_mul(160) + 32);
-            b.extend_from_slice(b"{\"version\":1,\"polylines\":[");
-            encode_polylines_chunk(left, &mut b);
-            b
-        });
-        let mut r = Vec::with_capacity(right.len().saturating_mul(160) + 8);
-        r.push(b',');
-        encode_polylines_chunk(right, &mut r);
-        r.extend_from_slice(b"]}");
-        (hl.join().expect("json encode worker panicked"), r)
-    });
-    buf_l.extend_from_slice(&buf_r);
-    // SAFETY: all appended tokens are ASCII and `pl.part` is valid UTF-8.
-    unsafe { String::from_utf8_unchecked(buf_l) }
+    out.push_str("]}");
+    out
 }
 
 #[cfg(test)]

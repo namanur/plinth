@@ -2,10 +2,7 @@
 //! recessed openings, streets, and semantic affordance anchors.
 //! Pure Rust `std` + `plinth_core`.
 
-pub mod instancing_arena;
-
-use plinth_core::{primitives, Color, Material, Mesh, PartRole, Scene, Vec3};
-use std::fmt::Write as _;
+use plinth_core::{primitives, push_json_f64, push_json_str, Color, Material, Mesh, PartRole, Scene, Vec3};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CellFeature {
@@ -1059,32 +1056,6 @@ pub fn build_street(spec: &StreetSpec, scene: &mut Scene) -> Vec<Anchor> {
     anchors
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn json_num(v: f64) -> String {
-    if !v.is_finite() {
-        return "0.0".into();
-    }
-    let v = if v.abs() < 1e-12 { 0.0 } else { v };
-    format!("{:.6}", v)
-}
-
 pub fn anchors_to_json(anchors: &[Anchor]) -> String {
     let mut out = String::new();
     out.push_str("{\"version\":1,\"anchors\":[");
@@ -1092,18 +1063,25 @@ pub fn anchors_to_json(anchors: &[Anchor]) -> String {
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(
-            out,
-            "{{\"name\":\"{}\",\"kind\":\"{}\",\"pos\":[{},{},{}],\"forward\":[{},{},{}]}}",
-            json_escape(&a.name),
-            json_escape(&a.kind),
-            json_num(a.pos.x),
-            json_num(a.pos.y),
-            json_num(a.pos.z),
-            json_num(a.forward.x),
-            json_num(a.forward.y),
-            json_num(a.forward.z),
-        );
+        out.push_str("{\"name\":");
+        push_json_str(&mut out, &a.name);
+        out.push_str(",\"kind\":");
+        push_json_str(&mut out, &a.kind);
+        out.push_str(",\"pos\":[");
+        for (k, v) in [a.pos.x, a.pos.y, a.pos.z].into_iter().enumerate() {
+            if k > 0 {
+                out.push(',');
+            }
+            push_json_f64(&mut out, if v.abs() < 1e-12 { 0.0 } else { v });
+        }
+        out.push_str("],\"forward\":[");
+        for (k, v) in [a.forward.x, a.forward.y, a.forward.z].into_iter().enumerate() {
+            if k > 0 {
+                out.push(',');
+            }
+            push_json_f64(&mut out, if v.abs() < 1e-12 { 0.0 } else { v });
+        }
+        out.push_str("]}");
     }
     out.push_str("]}");
     out
